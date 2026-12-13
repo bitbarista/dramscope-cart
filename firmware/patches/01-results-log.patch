@@ -1,0 +1,2150 @@
+diff -ruN -x build -x '*.labels' a/build.sh b/build.sh
+--- a/build.sh	2026-10-19 16:57:50.000000000 +0100
++++ b/build.sh	2026-11-01 20:16:44.251953585 +0000
+@@ -34,6 +34,12 @@
+   else
+     acme $1 -l "build/$2.labels" -o "build/$2_roml.bin" src/dramscope.asm
+   fi
++  # CART (patch): page 1, the start screen, assembled at eng_src against THIS
++  # build's labels -- every variant's engine routines are at its own addresses.
++  cp "build/$2.labels" build/cur.labels
++  acme -l "build/$2_pg1.labels" -o "build/$2_pg1.bin" src/cart_start.asm
++  acme -l "build/$2_pg3.labels" -o "build/$2_pg3.bin" src/cart_checks.asm
++  acme -l "build/$2_pg4.labels" -o "build/$2_pg4.bin" src/cart_keys.asm
+   pack "build/$2_roml.bin" build/dramscope_romh.bin "build/$2.bin"
+   cartconv -t easy -i "build/$2.bin" -o "build/$2.crt" -n "$3" >/dev/null
+   # ⚠ ASSERT THE CARTRIDGE NAME LANDED. Offset 32 of a .crt header is a 32-byte
+diff -ruN -x build -x '*.labels' a/src/cart_checks.asm b/src/cart_checks.asm
+--- a/src/cart_checks.asm	1970-01-01 01:00:00.000000000 +0100
++++ b/src/cart_checks.asm	2026-11-01 20:16:44.252197371 +0000
+@@ -0,0 +1,208 @@
++; DRAMscope cartridge -- PAGE 3, the machine checks.  (dramscope-cartridge patch;
++; CARTRIDGE-SPEC §1.5c). Not part of DRAMscope itself.
++;
++; Served by the Pico in place of the engine image, like page 1, and run ONCE by cart_start between
++; rom_sums and the start screen (Carl, 2026-10-18: "do 2"). ROML had no room for more checks; a
++; page has 4 KB. What it adds to sys_checks' SID and CIA1 timers:
++;   - CIA1 and CIA2 REGISTERS: timer A stopped, its latch written $55AA then $AA55, force-loaded,
++;     read back -- every data bit both ways, through each chip's own bus interface. Touches no
++;     port pin (keyboard, serial bus, user port, VIC bank).
++;   - CIA2's TIMERS, as sys_checks does CIA1's: from $FFFF on PHI2, the high byte must fall 3-5 over
++;     ~1000 cycles. Then CIA2 is put back exactly as eng_start left it: DRAMscope's flash time base.
++;   - THE VIDEO STANDARD, from the VIC-II's last raster line: 311 PAL, 262 or 261 NTSC [MOS 6567/6569
++;     line counts 263/262 and 312]. Information, not a fault.
++; w_sys gains 4 (CIA2 timers), 16 (CIA1 registers), 32 (CIA2 registers) and is sent again (SYS);
++; the standard goes as LOG_MSG_VID: 1 PAL, 2 NTSC, 3 NTSC (old VIC, 262 lines), 0 not known.
++;   - THE ROM SUMS (moved here from ROML, 2026-10-18), LOG_MSG_ROM, between SYS and VID.
++; ⚠ Runs from the paged region with ROML mapped ($37); returns to cart_start, which asks for
++; page 1 next. Uses only w_sys and the two scratch bytes below.
++
++!source "build/cur.labels"
++
++CK_VMAX  = WORK+78                      ; scratch: the highest raster low byte seen past 255
++CK_VID   = WORK+79
++ST_SCR1  = eng_src + $0400              ; (as page 1: nothing of this page may reach it)
++
++        * = eng_src
++ck_entry:
++        ; ---- the CIA registers: the latch read back through the counter, two patterns
++        lda #0
++        sta $dc0e                       ; CIA1 timer A stopped
++        ldy #1
++ck_r1:  lda ck_lo,y
++        sta $dc04
++        lda ck_hi,y
++        sta $dc05
++        lda #$10                        ; force load, still stopped
++        sta $dc0e
++        lda $dc04
++        cmp ck_lo,y
++        bne ck_r1b
++        lda $dc05
++        cmp ck_hi,y
++        bne ck_r1b
++        dey
++        bpl ck_r1
++        bmi ck_r2
++ck_r1b: lda w_sys
++        ora #16
++        sta w_sys
++ck_r2:  lda #0
++        sta $dd0e                       ; CIA2 timer A stopped (restored below)
++        ldy #1
++ck_r2l: lda ck_lo,y
++        sta $dd04
++        lda ck_hi,y
++        sta $dd05
++        lda #$10
++        sta $dd0e
++        lda $dd04
++        cmp ck_lo,y
++        bne ck_r2b
++        lda $dd05
++        cmp ck_hi,y
++        bne ck_r2b
++        dey
++        bpl ck_r2l
++        bmi ck_t
++ck_r2b: lda w_sys
++        ora #32
++        sta w_sys
++        ; ---- CIA2's timers A and B: stop, latch $FFFF, force-load, run on PHI2 (sys_checks' method)
++ck_t:   ldx #0
++ck_tl:  txa                             ; ⚠ timers 2 apart, control registers 1 apart (sys_checks)
++        lsr
++        tay
++        lda #0
++        sta $dd0e,y
++        lda #$ff
++        sta $dd04,x
++        sta $dd05,x
++        lda #$11
++        sta $dd0e,y
++        lda $dd05,x
++        sta CK_VMAX
++        txa
++        pha
++        jsr sc_wait
++        pla
++        tax
++        lda CK_VMAX
++        sec
++        sbc $dd05,x
++        cmp #3
++        bcc ck_tb
++        cmp #6
++        bcc ck_tok
++ck_tb:  lda w_sys
++        ora #4
++        sta w_sys
++ck_tok: lda #0
++        sta $dd0e,y
++        inx
++        inx
++        cpx #4
++        bne ck_tl
++        ; ⚠ CIA2 back as eng_start set it: TA free-running on PHI2, TB counting TA's underflows
++        lda #$ff
++        sta CIA2_TAL
++        sta CIA2_TAL+1
++        sta CIA2_TBL
++        sta CIA2_TBL+1
++        lda #$11
++        sta CIA2_CRA
++        lda #$51
++        sta CIA2_CRB
++        ; ---- the video standard: the highest raster line, as its low byte past 255
++ck_v1:  lda $d011                       ; wait for the lines past 255
++        bpl ck_v1
++        lda #0
++        sta CK_VMAX
++ck_v2:  lda $d012
++        cmp CK_VMAX
++        bcc ck_v3
++        sta CK_VMAX
++ck_v3:  lda $d011
++        bmi ck_v2
++        ldx #3
++ck_vf:  lda ck_lines,x
++        cmp CK_VMAX
++        beq ck_vk
++        dex
++        bne ck_vf
++ck_vk:  stx CK_VID                      ; 0 = not one of the three
++        ; ---- to the Pico: SYS again (with the new bits), then VID. Header $9E00+type, then
++        ; $9F00+byte per payload byte (log_core.h). No page crossing: one read each.
++        lda $9e06
++        ldx w_sys
++        lda $9f00,x
++        ; ---- the ROM sums (moved from ROML, 2026-10-18), then sent: LOG_MSG_ROM, 9 bytes
++        jsr rom_sums
++        lda $9e07
++        ldy #0
++ck_rs:  ldx w_rom,y
++        lda $9f00,x
++        iny
++        cpy #9
++        bne ck_rs
++        lda $9e0a
++        ldx CK_VID
++        lda $9f00,x
++        rts
++
++; rom_sums -- CART (system checks phase 3, 2026-10-18): a 16-bit sum and an 8-bit XOR of BASIC
++; ($A000-$BFFF), KERNAL ($E000-$FFFF) and the character ROM ($D000-$DFFF, $01 = $33 for the read:
++; CHAREN low maps it in place of I/O). Sent to the Pico (LOG_MSG_ROM, by ck_entry), which holds the table of known
++; versions -- the C64 needs none. ~0.8 s at power-on. Uses mptr (no march is running yet).
++; Clobbers A, X, Y.
++rs_one: sta mptr+1                      ; A = first page, X = w_rom offset, w_todh = pages
++        lda #0
++        sta mptr
++        sta w_rom,x
++        sta w_rom+1,x
++        sta w_rom+2,x
++        ldy #0
++rs_l:   lda (mptr),y
++        pha
++        clc
++        adc w_rom,x
++        sta w_rom,x
++        bcc rs_n
++        inc w_rom+1,x
++rs_n:   pla
++        eor w_rom+2,x
++        sta w_rom+2,x
++        iny
++        bne rs_l
++        inc mptr+1
++        dec w_todh
++        bne rs_l
++        rts
++rom_sums:
++        lda #$20                        ; BASIC: 32 pages
++        sta w_todh
++        lda #$a0
++        ldx #0
++        jsr rs_one
++        lda #$20                        ; KERNAL
++        sta w_todh
++        lda #$e0
++        ldx #3
++        jsr rs_one
++        lda #$33                        ; the character ROM, in place of I/O
++        sta CPUPORT
++        lda #$10
++        sta w_todh
++        lda #$d0
++        ldx #6
++        jsr rs_one
++        lda #BANK_IO                    ; I/O back
++        sta CPUPORT
++        rts
++
++
++ck_lo:  !byte $55, $aa                  ; the latch patterns, low and high bytes swapped between
++ck_hi:  !byte $aa, $55                  ; the two: every bit 0 and 1 in both registers
++ck_lines:!byte $ff, $37, $06, $05       ; [0] unused; PAL 311, NTSC 262, NTSC (old VIC) 261
++ck_end:
++!if ck_end > ST_SCR1 { !error "page 3 runs past its region" }
+diff -ruN -x build -x '*.labels' a/src/cart_keys.asm b/src/cart_keys.asm
+--- a/src/cart_keys.asm	1970-01-01 01:00:00.000000000 +0100
++++ b/src/cart_keys.asm	2026-11-01 20:16:44.252419810 +0000
+@@ -0,0 +1,309 @@
++; DRAMscope cartridge -- PAGE 4, the keyboard test.  (dramscope-cartridge patch;
++; CARTRIDGE-SPEC §1.5c). Not part of DRAMscope itself.
++;
++; K on the start screen (Carl, 2026-10-18: "do 3"). Every key of the 8 x 8 matrix, RESTORE (its NMI)
++; and both joystick ports, on a drawing of the keyboard: grey until seen, yellow while down, green
++; once seen, with a count. A dead key, a dead row or column, or a ghosting pair shows at once.
++; Back to the start screen: RUN/STOP held 2 s, or no key for a minute -- the wait always ends.
++;
++; ⚠ PAGES ARE SWAPPED FROM RAM. This code runs from the paged region, so it cannot ask for another
++; page and keep running: kb_tramp (12 bytes, copied to WORK+80) asks for page X, waits for its tag,
++; and jumps to its entry. Page 1 comes here the same way. Nothing in ROML changes.
++; ⚠ RESTORE: in 8K mode its NMI goes through the KERNAL to ($0318), which is DRAMscope workspace
++; (w_hpar). Here it points at kb_nmi (in RAM, after the trampoline) and is put back on the way out.
++; And DRAMscope 1.9 latches /NMI low from entry so RESTORE does nothing: this page releases the
++; latch while it runs and sets it again before it leaves.
++; Uses: CIA1 (port A columns out, port B rows in; port A as inputs for joystick 2), strp, WORK+80-
++; WORK+200. Screen: the lower/upper case set, as DRAMscope's.
++
++!source "build/cur.labels"
++
++KB_TRAMP = WORK+80                      ; 12 bytes: the page swap, in RAM
++KB_NMIH  = WORK+92                      ; 4 bytes: inc KB_NMI / rti
++KB_NMI   = WORK+96                      ; RESTORE seen since the last frame (the NMI counts it)
++KB_V0318 = WORK+97                      ; ($0318) as it was
++KB_HOLD  = WORK+99                      ; frames RUN/STOP has been held
++KB_IDLE  = WORK+100                     ; 16 bits: frames with nothing down
++KB_J1    = WORK+102
++KB_J2    = WORK+103
++KB_ROWS  = WORK+104                     ; the column's rows, down = 1
++KB_I     = WORK+105
++KB_COUNT = WORK+106
++KB_SEEN  = WORK+120                     ; KB_N bytes: 1 = seen (to WORK+194)
++KB_HOLDN = 100                          ; 2 s at 50 Hz
++KB_IDLEN = 3000                         ; a minute
++CIA1PRA  = $dc00
++CIA1PRB  = $dc01
++CIA1DDRA = $dc02
++NMIVEC   = $0318
++ST_SCR1  = eng_src + $0400              ; (as page 1)
++
++        * = eng_src
++kb_entry:
++        sei
++        lda #BANK_IO
++        sta CPUPORT
++        lda #C_BLACK
++        sta BGCOL
++        lda #C_DKGREY
++        sta BORDER
++        ; the screen: rows 0-24 from kb_screen, grey; the title white
++        ldx #0
++kb_s:   lda kb_screen,x
++        sta SCREEN,x
++        lda kb_screen+250,x
++        sta SCREEN+250,x
++        lda kb_screen+500,x
++        sta SCREEN+500,x
++        lda kb_screen+750,x
++        sta SCREEN+750,x
++        lda #C_GREY
++        sta COLRAM,x
++        sta COLRAM+250,x
++        sta COLRAM+500,x
++        sta COLRAM+750,x
++        inx
++        cpx #250
++        bne kb_s
++        ldx #12
++        lda #C_WHITE
++kb_t:   sta COLRAM+41,x                 ; "KEYBOARD TEST", row 1
++        dex
++        bpl kb_t
++kb_drawn:
++        ; RESTORE's NMI -> kb_nmi, ($0318) kept to be put back
++        lda NMIVEC
++        sta KB_V0318
++        lda NMIVEC+1
++        sta KB_V0318+1
++        ldx #3
++kb_n1:  lda kb_nmi_t,x
++        sta KB_NMIH,x
++        dex
++        bpl kb_n1
++        lda #<KB_NMIH
++        sta NMIVEC
++        lda #>KB_NMIH
++        sta NMIVEC+1
++        ; ⚠ DRAMscope 1.9 HOLDS /NMI LOW (entry's RESTORE latch: CIA2's timer A interrupt, never
++        ; acknowledged), so RESTORE makes no edge -- and no NMI here. Let go of it for the test:
++        ; timer A's interrupt off, then the acknowledge. Put back on the way out (kb_out).
++        lda #$01
++        sta $dd0d                       ; CIA2 ICR: clear the timer A mask bit
++        lda $dd0d                       ; read: /NMI released -- RESTORE is the only source now
++        ; nothing seen yet
++        lda #0
++        ldx #KB_N-1
++kb_z:   sta KB_SEEN,x
++        dex
++        bpl kb_z
++        sta KB_NMI
++        sta KB_HOLD
++        sta KB_IDLE
++        sta KB_IDLE+1
++; ---------------------------------------------------------------- one frame
++kb_frame:
++        jsr ls_frame
++        ; joystick 1: no column driven, so a row read low is the joystick (or a short)
++        lda #$ff
++        sta CIA1DDRA
++        sta CIA1PRA
++        lda CIA1PRB
++        eor #$ff
++        and #$1f
++        sta KB_J1
++        ; joystick 2: port A as inputs for a moment
++        lda #0
++        sta CIA1DDRA
++        lda CIA1PRA
++        eor #$ff
++        and #$1f
++        sta KB_J2
++        lda #$ff
++        sta CIA1DDRA
++        lda #0
++        sta KB_COUNT                    ; here: something is down this frame
++        ; the matrix: column c driven low, rows read; joystick 1's rows masked out (it would
++        ; light a whole row of keys)
++        ldx #0                          ; X = key index, 0..63
++kb_col: txa
++        lsr
++        lsr
++        lsr
++        tay
++        lda kb_colsel,y
++        sta CIA1PRA
++        lda CIA1PRB
++        eor #$ff
++        sta KB_ROWS
++        lda KB_J1
++        eor #$ff
++        and KB_ROWS
++        sta KB_ROWS
++kb_row: lsr KB_ROWS
++        lda #0
++        rol                             ; A = this key down
++        jsr kb_show
++        inx
++        txa
++        and #7
++        bne kb_row
++        cpx #64
++        bne kb_col
++        lda #$ff
++        sta CIA1PRA
++        ; RESTORE (64): the NMI counted it
++        lda KB_NMI
++        beq kb_r0
++        lda #0
++        sta KB_NMI
++        lda #1
++kb_r0:  jsr kb_show                     ; X = 64
++        inx
++        ; the joysticks: 65-69 port 1, 70-74 port 2, bit 0 first
++        lda KB_J1
++        sta KB_ROWS
++kb_j1:  lsr KB_ROWS
++        lda #0
++        rol
++        jsr kb_show
++        inx
++        cpx #70
++        bne kb_j1
++        lda KB_J2
++        sta KB_ROWS
++kb_j2:  lsr KB_ROWS
++        lda #0
++        rol
++        jsr kb_show
++        inx
++        cpx #75
++        bne kb_j2
++        ; the count of keys seen (0-64, RESTORE included: 65)
++        ldx #0
++        ldy #0
++kb_c:   lda KB_SEEN,x
++        beq kb_c1
++        iny
++kb_c1:  inx
++        cpx #65
++        bne kb_c
++        tya
++        ldx #$2f
++kb_dv:  inx
++        sec
++        sbc #10
++        bcs kb_dv
++        adc #$3a
++        sta SCREEN+KB_SEEN_AT+1
++        cpx #$30                        ; no leading zero
++        bne kb_dz
++        ldx #$20
++kb_dz:  stx SCREEN+KB_SEEN_AT
++        ; RUN/STOP held (63): count; released: reset
++        lda #$7f
++        sta CIA1PRA
++        lda CIA1PRB
++        ldx #$ff
++        stx CIA1PRA
++        and #$80
++        bne kb_h0
++        inc KB_HOLD
++        lda KB_HOLD
++        cmp #KB_HOLDN
++        bcs kb_out
++        bcc kb_idle
++kb_h0:  lda #0
++        sta KB_HOLD
++        ; a minute with nothing down: back
++kb_idle:lda KB_COUNT
++        beq kb_i1
++        lda #0
++        sta KB_IDLE
++        sta KB_IDLE+1
++        jmp kb_frame
++kb_i1:  inc KB_IDLE
++        bne kb_i2
++        inc KB_IDLE+1
++kb_i2:  lda KB_IDLE+1
++        cmp #>KB_IDLEN
++        bcc kb_fr
++        lda KB_IDLE
++        cmp #<KB_IDLEN
++        bcs kb_out
++kb_fr:  jmp kb_frame
++; ---------------------------------------------------------------- back to the start screen
++kb_out: ; ⚠ every key up first, or the start screen reads RUN/STOP as stuck and ignores the keyboard
++        jsr ls_frame
++        lda #0
++        sta CIA1PRA
++        lda CIA1PRB
++        ldx #$ff
++        stx CIA1PRA
++        cmp #$ff
++        bne kb_out
++        sei
++        ; ⚠ THE LATCH BACK, before ($0318) is: timer A's interrupt on again; its next underflow
++        ; (at most 66 ms: eng_start's $FFFF on PHI2) goes into kb_nmi and holds /NMI low, so
++        ; RESTORE is harmless again for the test that follows. 6 frames = 120 ms.
++        lda #$81
++        sta $dd0d
++        ldx #6
++kb_rl:  jsr ls_frame
++        dex
++        bne kb_rl
++        lda KB_V0318
++        sta NMIVEC
++        lda KB_V0318+1
++        sta NMIVEC+1
++        ldx #11
++kb_t1:  lda kb_tramp,x
++        sta KB_TRAMP,x
++        dex
++        bpl kb_t1
++        ldx #1                          ; page 1: the start screen, from the top
++        jmp KB_TRAMP
++
++; kb_show -- key X: A = 1 down now. Marks it seen; colours its cells: yellow down, green seen,
++; grey not yet. Preserves X.
++kb_show:
++        tay
++        beq kb_sh1
++        sta KB_SEEN,x
++        sta KB_COUNT
++        lda #C_YELLOW
++        bne kb_sh3
++kb_sh1: lda KB_SEEN,x
++        beq kb_sh2
++        lda #C_GREEN
++        bne kb_sh3
++kb_sh2: lda #C_DKGREY
++kb_sh3: sta KB_I
++        lda kb_lo,x
++        sta strp
++        lda kb_hi,x
++        clc
++        adc #>COLRAM
++        sta strp+1
++        ldy kb_len,x
++        dey
++        lda KB_I
++kb_sh4: sta (strp),y
++        dey
++        bpl kb_sh4
++        rts
++
++kb_colsel: !byte $fe, $fd, $fb, $f7, $ef, $df, $bf, $7f
++; the trampoline, copied to KB_TRAMP: X = the page
++kb_tramp:
++        lda PG_REQ,x                    ; KB_TRAMP+0: ask (no page crossing: $9E10-$9E1F)
++        txa
++        jsr pg_wait
++        !byte $b0, $f7                  ; bcs -9: no answer yet, ask again (relative: runs in RAM)
++        jmp ST_ENTRY
++kb_nmi_t:
++        inc KB_NMI                      ; copied to KB_NMIH: the KERNAL's NMI entry has done SEI
++        rti                             ; and nothing else; RTI puts the flags back
++!source "src/cart_keys_data.asm"
++kb_end:
++!if kb_end > eng_src + 4096 { !error "page 4 is bigger than the engine image" }
+diff -ruN -x build -x '*.labels' a/src/cart_keys_data.asm b/src/cart_keys_data.asm
+--- a/src/cart_keys_data.asm	1970-01-01 01:00:00.000000000 +0100
++++ b/src/cart_keys_data.asm	2026-11-01 20:16:44.252601879 +0000
+@@ -0,0 +1,47 @@
++; GENERATED by firmware/tools/keys_layout.py -- the keyboard test's screen and key cells.
++KB_N = 75                               ; 64 matrix keys, RESTORE, 2 x 5 joystick bits
++KB_SEEN_AT = 732
++kb_lo:
++        !byte $c1, $5d, $f7, $b5, $c5, $15, $65, $f4, $a7, $f7, $45, $a9, $98, $47, $f9
++        !byte $94, $ab, $fb, $49, $ad, $9c, $4b, $fd, $9a, $af, $ff, $4d, $b1, $a0, $4f
++        !byte $01, $9e, $b3, $03, $51, $b5, $a4, $53, $05, $a2, $b7, $07, $55, $b9, $a8
++        !byte $57, $09, $a6, $bb, $0b, $59, $bd, $ac, $5b, $0d, $aa, $a3, $a1, $f1, $a5
++        !byte $e9, $91, $f5, $41, $0f, $65, $68, $6d, $72, $78, $8d, $90, $95, $9a, $a0
++kb_hi:
++        !byte $00, $01, $01, $01, $00, $01, $01, $01, $00, $00, $01, $00, $01, $01, $00
++        !byte $01, $00, $00, $01, $00, $01, $01, $00, $01, $00, $00, $01, $00, $01, $01
++        !byte $01, $01, $00, $01, $01, $00, $01, $01, $01, $01, $00, $01, $01, $00, $01
++        !byte $01, $01, $01, $00, $01, $01, $00, $01, $01, $01, $01, $00, $00, $00, $00
++        !byte $01, $01, $00, $01, $01, $02, $02, $02, $02, $02, $02, $02, $02, $02, $02
++kb_len:
++        !byte $03, $03, $02, $02, $02, $02, $02, $02, $01, $01, $01, $01, $01, $01, $01
++        !byte $03, $01, $01, $01, $01, $01, $01, $01, $01, $01, $01, $01, $01, $01, $01
++        !byte $01, $01, $01, $01, $01, $01, $01, $01, $01, $01, $01, $01, $01, $01, $01
++        !byte $01, $01, $01, $01, $01, $01, $03, $03, $01, $01, $01, $01, $01, $03, $01
++        !byte $05, $02, $01, $03, $03, $02, $04, $04, $05, $04, $02, $04, $04, $05, $04
++kb_screen:                              ; rows 0-24, 40 screen codes each
++        !byte $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20
++        !byte $20, $4b, $45, $59, $42, $4f, $41, $52, $44, $20, $54, $45, $53, $54, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20
++        !byte $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20
++        !byte $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20
++        !byte $20, $1f, $20, $31, $20, $32, $20, $33, $20, $34, $20, $35, $20, $36, $20, $37, $20, $38, $20, $39, $20, $30, $20, $2b, $20, $2d, $20, $1c, $20, $48, $4f, $4d, $20, $44, $45, $4c, $20, $46, $31, $20
++        !byte $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20
++        !byte $20, $43, $54, $4c, $20, $51, $20, $57, $20, $45, $20, $52, $20, $54, $20, $59, $20, $55, $20, $49, $20, $4f, $20, $50, $20, $00, $20, $2a, $20, $1e, $20, $52, $45, $53, $20, $20, $20, $46, $33, $20
++        !byte $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20
++        !byte $20, $53, $54, $50, $20, $41, $20, $53, $20, $44, $20, $46, $20, $47, $20, $48, $20, $4a, $20, $4b, $20, $4c, $20, $3a, $20, $3b, $20, $3d, $20, $52, $45, $54, $20, $20, $20, $20, $20, $46, $35, $20
++        !byte $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20
++        !byte $20, $43, $3d, $20, $4c, $53, $48, $20, $5a, $20, $58, $20, $43, $20, $56, $20, $42, $20, $4e, $20, $4d, $20, $2c, $20, $2e, $20, $2f, $20, $52, $53, $48, $20, $20, $20, $20, $20, $20, $46, $37, $20
++        !byte $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20
++        !byte $20, $20, $20, $20, $20, $20, $20, $20, $20, $53, $50, $41, $43, $45, $20, $43, $52, $53, $52, $20, $44, $4e, $20, $52, $54, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20
++        !byte $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20
++        !byte $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20
++        !byte $20, $4a, $4f, $59, $53, $54, $49, $43, $4b, $20, $31, $3a, $20, $55, $50, $20, $44, $4f, $57, $4e, $20, $4c, $45, $46, $54, $20, $52, $49, $47, $48, $54, $20, $46, $49, $52, $45, $20, $20, $20, $20
++        !byte $20, $4a, $4f, $59, $53, $54, $49, $43, $4b, $20, $32, $3a, $20, $55, $50, $20, $44, $4f, $57, $4e, $20, $4c, $45, $46, $54, $20, $52, $49, $47, $48, $54, $20, $46, $49, $52, $45, $20, $20, $20, $20
++        !byte $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20
++        !byte $20, $4b, $45, $59, $53, $20, $53, $45, $45, $4e, $3a, $20, $20, $20, $20, $4f, $46, $20, $36, $35, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20
++        !byte $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20
++        !byte $20, $47, $52, $45, $59, $3a, $20, $4e, $4f, $54, $20, $59, $45, $54, $20, $20, $59, $45, $4c, $4c, $4f, $57, $3a, $20, $44, $4f, $57, $4e, $20, $20, $47, $52, $45, $45, $4e, $3a, $20, $4f, $4b, $20
++        !byte $20, $4a, $4f, $59, $53, $54, $49, $43, $4b, $20, $31, $20, $53, $48, $41, $52, $45, $53, $20, $54, $48, $45, $20, $4b, $45, $59, $42, $4f, $41, $52, $44, $20, $4c, $49, $4e, $45, $53, $2e, $20, $20
++        !byte $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20, $20
++        !byte $20, $48, $4f, $4c, $44, $20, $52, $55, $4e, $2f, $53, $54, $4f, $50, $20, $32, $20, $53, $45, $43, $4f, $4e, $44, $53, $20, $54, $4f, $20, $47, $4f, $20, $42, $41, $43, $4b, $2e, $20, $20, $20, $20
++        !byte $20, $4e, $4f, $20, $4b, $45, $59, $20, $46, $4f, $52, $20, $41, $20, $4d, $49, $4e, $55, $54, $45, $3a, $20, $42, $41, $43, $4b, $20, $42, $59, $20, $49, $54, $53, $45, $4c, $46, $2e, $20, $20, $20
+diff -ruN -x build -x '*.labels' a/src/cart_start.asm b/src/cart_start.asm
+--- a/src/cart_start.asm	1970-01-01 01:00:00.000000000 +0100
++++ b/src/cart_start.asm	2026-11-01 20:16:44.252940039 +0000
+@@ -0,0 +1,459 @@
++; DRAMscope cartridge -- PAGE 1, the start screen.  (dramscope-cartridge
++; patch; CARTRIDGE-SPEC §1.5c). Not part of DRAMscope itself.
++;
++; The Pico serves this in place of the engine image (eng_src) between the boot
++; copy and P1, when cart_start asks for page 1. It is assembled AT eng_src against
++; the labels of the build it goes with (build.sh: build/cur.labels), so it calls
++; that build's own clear_screen, draw_chrome, setpos and the rest.
++;
++; The two screens are RENDERED BY THE PICO into ST_SCR1 (start) and ST_SCR2 (QR):
++; 25 row colours, then 25 x 40 screen codes. This code only shows them, counts
++; down, and reads the keyboard:
++;   1-5   that board, for this power-on only, and testing starts at once
++;   Q     the QR screen (if the Pico made one); any key back, 1-5 included
++;   other held: stay, up to 2 minutes. Down already at the start: ignored (stuck).
++;   ⚠ A key counts only when seen on ST_DEB frames running, and never when a row reads low
++;   with no column driven: that is a joystick in port 1 (it shares port B) or a short, and
++;   pushed up or right it read as 5 or 4 -- a two-chip board, and a wrong chip named.
++; ⚠ It touches CIA1 before any test starts and leaves port A an input again.
++
++!source "build/cur.labels"
++
++ST_SCR1  = eng_src + $0400              ; the start screen
++ST_SCR2  = ST_SCR1 + $0420              ; the QR screen
++ST_INFO  = ST_SCR2 + $0420              ; [0] bit0: QR present, bit1: HALT  [1] seconds to count
++ST_END   = ST_INFO + 2
++!if ST_END > eng_src + 4096 {
++        !error "page 1 is bigger than the engine image it replaces"
++}
++CIA1PRA  = $dc00                        ; keyboard: columns out
++CIA1PRB  = $dc01                        ;           rows in
++CIA1DDRA = $dc02
++ST_HOLDMAX = 6000                       ; frames: 2 minutes at 50 Hz
++ST_KEY_Q = $11
++ST_KEY_SP= $12                          ; SPACE: start now (2026-10-18)
++ST_KEY_K = $13                          ; K: the keyboard test, page 4 (2026-10-18)
++KB_TRAMP = WORK+80                      ; the page swap, in RAM (cart_keys.asm)
++ST_HALT  = $02                          ; ST_INFO[0]: ST_SCR1 is the +5V HALT screen
++
++; ⚠ WORKSPACE ABOVE THE 64 STASHED BYTES: all of this is finished with before P1.
++st_fr    = WORK+64                      ; frames left in this second
++st_secs  = WORK+65
++st_hold  = WORK+66                      ; 16 bits
++st_stuck = WORK+68                      ; 1 = a key was down at the start
++st_row   = WORK+69
++st_which = WORK+72                      ; 0 = the start screen, 1 = the QR screen
++st_ack   = WORK+73                      ; 1 = the Pico has been told a key was pressed
++st_t16   = WORK+70                      ; 16 bits: frames since the start (INJ_*)
++st_last  = WORK+74                      ; the key the last scan saw (0 none)
++st_same  = WORK+75                      ; frames it has been seen again, to ST_DEB-1
++st_pa    = WORK+76                      ; TESTS ONLY: the columns just driven
++st_xs    = WORK+77                      ; TESTS ONLY: X kept
++ST_DEB   = 3                            ; frames running before a key counts
++
++        * = eng_src
++st_entry:
++        lda ST_INFO                     ; served as the halt page (ov_halt), or +5V high at
++        and #ST_HALT                    ; the start: no start screen, stop
++        beq st_go
++        jmp st_halt
++st_go:  lda #C_DKGREY                   ; ⚠ NOT red or green: they mean THIS
++        sta BORDER                      ; machine, now, and nothing is tested yet
++        jsr st_show1
++        lda #$ff
++        sta CIA1DDRA
++        lda #0
++        sta st_hold
++        sta st_hold+1
++        sta st_stuck
++        sta st_t16
++        sta st_t16+1
++        sta st_ack
++        sta st_last
++        sta st_same
++        sta CIA1PRA
++        jsr st_rd
++        cmp #$ff
++        beq st_k0
++        inc st_stuck                    ; stuck key, or a joystick in port 1
++        lda #V_ROW+3
++        sta w_row
++        lda #1
++        sta w_col
++        lda #C_GREY
++        sta w_col2
++        lda w_sys                       ; ⚠ CIA1's timers failed (sys_checks, before this page):
++        and #$12                        ; (timers 2, registers 16: page 3) then port B is the CIA, not a key -- say so (Carl,
++        beq st_k_s                      ; 2026-10-18; the board simulator, CIA1 pulled, read as
++        lda #<st_s_cia                  ; "A KEY READS AS HELD")
++        ldy #>st_s_cia
++        bne st_k_p                      ; (Y: the high byte, never 0)
++st_k_s: lda #<st_s_stuck
++        ldy #>st_s_stuck
++st_k_p: jsr prstr
++st_k0:  lda ST_INFO+1
++        sta st_secs
++        ; ⚠ TWO DIGITS (2026-10-18): the +5V hold is 99 s and a session worth reading 30 s.
++        ; This was "ora #$30" -- one digit -- and drew a garbage character for the hold.
++st_sec: lda st_secs
++        ldx #$2f
++st_dv:  inx
++        sec
++        sbc #10
++        bcs st_dv
++        adc #$3a                        ; the ones, as a digit
++        sta SCREEN+23*40+20
++        txa
++        cmp #$30
++        bne st_dt
++        lda #$20                        ; no leading zero
++st_dt:  sta SCREEN+23*40+19             ; after "TESTING STARTS IN "
++        lda #50
++        sta st_fr
++st_frm: jsr st_lf
++        jsr st_scan
++        beq st_tick
++        jsr st_seen                     ; any key: the session on screen has been seen
++        cmp #ST_KEY_SP
++        beq st_done
++        cmp #6
++        bcc st_board
++        cmp #ST_KEY_Q
++        beq st_qr
++        cmp #ST_KEY_K
++        beq st_keys
++        jsr st_held                     ; another key: stand still, to the cap
++        jmp st_frm
++st_tick:dec st_fr
++        bne st_frm
++        dec st_secs
++        bpl st_sec
++st_done:lda #0                          ; CIA1 port A an input again
++        sta CIA1DDRA
++        rts                             ; ⚠ NOT the redraw: cart_start does it, page 0 back.
++                                        ; draw_chrome prints s_running from INSIDE the
++                                        ; paged region; redrawn here it read page 1's $FF
++                                        ; (checkerboard row 24, first real cartridge)
++st_board:
++        sta w_board
++        jmp st_done
++; K: the keyboard test. ⚠ This page cannot ask for another and keep running: the 12-byte
++; trampoline goes to RAM and swaps from there; page 4 comes back to page 1's top the same way.
++st_keys:lda #0
++        sta CIA1DDRA                    ; CIA1 port A an input again (page 4 sets its own)
++        ldx #11
++st_kt:  lda st_tramp,x
++        sta KB_TRAMP,x
++        dex
++        bpl st_kt
++        ldx #4
++        jmp KB_TRAMP
++st_tramp:
++        lda PG_REQ,x                    ; ask for page X (no page crossing: $9E10-$9E1F)
++        txa
++        jsr pg_wait
++        !byte $b0, $f7                  ; bcs -9: no answer yet, ask again (relative: runs in RAM)
++        jmp ST_ENTRY
++
++; Q: the QR screen, until a key; every key comes back here (it shows no board list)
++st_qr:  lda ST_INFO
++        and #1
++        beq st_frm                      ; the Pico made none
++        lda #1
++        jsr st_show
++st_qr_shown:                            ; the harness photographs it here
++st_qr1: jsr st_lf                       ; let go of Q first
++        jsr st_held
++        jsr st_scan
++        bne st_qr1
++st_qr2: jsr st_lf
++        jsr st_held                     ; ⚠ the cap applies here too
++        lda st_stuck
++        bne st_qr3
++        jsr st_scan
++        beq st_qr2
++st_qr4: jsr st_lf                       ; ⚠ and let go of it: still down back on the start
++        jsr st_held                     ; screen, a 1-5 chose that board -- the injected
++        lda st_stuck                    ; one-frame key could never show it
++        bne st_qr3
++        jsr st_scan
++        bne st_qr4
++st_qr3: jsr st_show1                    ; back, and this second again
++        jmp st_sec
++
++; st_seen -- once: tell the Pico (a read of $9E08, the log window's ACK header) that a key was
++; pressed while this screen was up. The Pico marks the session it showed as REVIEWED, so the
++; next power-on does not hold it again. A countdown that runs out sends nothing: the session
++; stays unreviewed and comes back with the reset button. Preserves A.
++st_seen:pha
++        lda st_ack
++        bne st_sn1
++        lda $9e08
++        inc st_ack
++st_sn1: pla
++        rts
++
++; st_lf -- one frame, and the Pico's halt bit: it sets it, with the halt screen in ST_SCR1, when
++; the +5V goes high while this page is up. Never returns then.
++st_lf:  jsr ls_frame
++        lda ST_INFO
++        and #ST_HALT
++        bne st_halt
++        rts
++
++; st_halt -- THE +5V HALT (Carl, 2026-10-18: "a real C64 killer ... stop the test"). From the
++; start screen, or from ov_halt mid-test (page 2). ⚠ SELF-CONTAINED: no engine routine, no zero
++; page, no RAM but the screen -- the test may have been anywhere. The Pico's screen on red,
++; white text, the border flashing red and black, voice 2's buzz every ~3 s, until power-off.
++st_halt:sei
++        lda #BANK_IO
++        sta CPUPORT
++        lda #$1b                        ; display on, text, 25 rows
++        sta VICCTL1
++        lda #$16                        ; DRAMscope's screen and lower/upper case set
++        sta VICMEM
++        lda #C_RED
++        sta BGCOL
++        ldx #0
++sh_c:   lda ST_SCR1+25,x
++        sta SCREEN,x
++        lda ST_SCR1+25+$100,x
++        sta SCREEN+$100,x
++        lda ST_SCR1+25+$200,x
++        sta SCREEN+$200,x
++        lda ST_SCR1+25+$2e8,x
++        sta SCREEN+$2e8,x
++        lda #C_WHITE
++        sta COLRAM,x
++        sta COLRAM+$100,x
++        sta COLRAM+$200,x
++        sta COLRAM+$2e8,x
++        inx
++        bne sh_c
++        lda #$0f
++        sta SID+$18
++st_halted:                              ; the harness photographs it here
++        ldy #149                        ; the first buzz at once
++sh_f:   lda RASTER
++        cmp #$80
++        bne sh_f
++sh_f2:  lda RASTER
++        cmp #$80
++        beq sh_f2
++        iny
++        tya
++        and #$10                        ; ~1.5 Hz
++        beq sh_b0
++        lda #C_RED
++        bne sh_b1
++sh_b0:  lda #C_BLACK
++sh_b1:  sta BORDER
++        cpy #150                        ; ~3 s
++        bcc sh_f
++sh_bz:  ldy #0                          ; once a buzz (the harness counts it here)
++        lda #$20                        ; voice 2 gate off, then the buzz again
++        sta SID+$0b
++        ldx #6
++sh_s:   lda br_sid+7,x
++        sta SID+7,x
++        dex
++        bpl sh_s
++        jmp sh_f
++
++; count a frame held; past the cap, stop listening to the keyboard
++st_held:inc st_hold
++        bne st_h1
++        inc st_hold+1
++st_h1:  lda st_hold+1
++        cmp #>ST_HOLDMAX
++        bcc st_h2
++        lda st_hold
++        cmp #<ST_HOLDMAX
++        bcc st_h2
++        lda #1
++        sta st_stuck
++st_h2:  rts
++
++; st_scan -- A = 0 (Z set) nothing, 1-5 a board, ST_KEY_Q, $FF another key.
++; Matrix: CIA1 port A drives a column low, port B reads the rows (C64
++; Programmer's Reference Guide, keyboard matrix): 1 = PA7/PB0, 2 = PA7/PB3,
++; 3 = PA1/PB0, 4 = PA1/PB3, 5 = PA2/PB0, Q = PA7/PB6.
++st_scan:
++        inc st_t16
++        bne st_sc0
++        inc st_t16+1
++st_sc0: lda st_stuck
++        bne st_none
++        lda #$ff                        ; no column driven: a row low now is not a key
++        sta CIA1PRA
++        jsr st_rd
++        cmp #$ff
++        bne st_none                     ; joystick in port 1, or a short
++        ldx #7                          ; the table: 1-5, Q, SPACE, K
++st_sk:  lda st_pra,x
++        sta CIA1PRA
++        jsr st_rd
++        and st_pbm,x
++        beq st_hit                      ; active low
++        dex
++        bpl st_sk
++        lda #0
++        sta CIA1PRA
++        jsr st_rd
++        cmp #$ff
++        beq st_none
++        lda #$ff
++        bne st_deb
++st_hit: lda st_val,x
++st_deb: cmp st_last                     ; the same key as last frame?
++        sta st_last
++        bne st_new
++        lda st_same
++        cmp #ST_DEB-1
++        bcs st_dok
++        inc st_same
++        lda st_same
++        cmp #ST_DEB-1
++        bcc st_n0
++st_dok: lda st_last                     ; Z clear
++        rts
++st_none:lda #0
++        sta st_last
++st_new: lda #0
++        sta st_same
++st_n0:  lda #0
++        rts
++
++; st_rd -- CIA1 port B, the rows. Preserves X.
++!ifndef INJ_F1 {
++st_rd:  lda CIA1PRB
++        rts
++} else {
++; TESTS ONLY: the matrix, simulated. INJ_Kn is held for INJ_N frames from frame INJ_Fn: a key
++; code (1-5, ST_KEY_Q, ST_KEY_SP, $FF another key: RETURN, PA0/PB1) pulls its row low only
++; while its column is driven; $20+rows is a joystick in port 1, its rows low whatever is driven.
++; So everything from the CIA writes on -- the decode, the joystick check, the debounce -- is
++; the real code.
++!ifndef INJ_N { INJ_N = 5 }
++st_rd:  sta st_pa
++        stx st_xs
++        lda st_t16
++        sec
++        sbc #<INJ_F1
++        tax
++        lda st_t16+1
++        sbc #>INJ_F1
++        bne st_r2
++        cpx #INJ_N
++        bcs st_r2
++        lda #INJ_K1
++        bne st_rk
++st_r2:
++!ifdef INJ_F2 {
++        lda st_t16
++        sec
++        sbc #<INJ_F2
++        tax
++        lda st_t16+1
++        sbc #>INJ_F2
++        bne st_up
++        cpx #INJ_N
++        bcs st_up
++        lda #INJ_K2
++        bne st_rk
++}
++st_up:  lda #$ff
++st_rx:  ldx st_xs
++        cmp #0                          ; flags from A, as lda CIA1PRB leaves them
++        rts
++st_rk:  cmp #$20
++        bcc st_rk1
++        cmp #$40
++        bcs st_rk1
++        and #$1f                        ; a joystick
++        eor #$ff
++        bne st_rx
++st_rk1: ldx #7
++st_rk2: cmp st_val,x
++        beq st_rk3
++        dex
++        bpl st_rk2
++        lda st_pa                       ; another key: RETURN
++        ora #$fe
++        cmp #$fe
++        bne st_up
++        lda #$fd
++        bne st_rx
++st_rk3: lda st_pa
++        ora st_pra,x
++        cmp st_pra,x
++        bne st_up
++        lda st_pbm,x
++        eor #$ff
++        jmp st_rx
++}
++st_pra: !byte $7f, $7f, $fd, $fd, $fb, $7f, $7f, $ef
++st_pbm: !byte $01, $08, $01, $08, $01, $40, $10, $20
++st_val: !byte 1, 2, 3, 4, 5, ST_KEY_Q, ST_KEY_SP, ST_KEY_K   ; SPACE = PA7/PB4, K = PA4/PB5
++
++; st_show1 / st_show -- copy a Pico screen (A/X = it) to the C64's; the start
++; screen also gets the title's "scope" in cyan, as always.
++st_show1:
++        lda #0
++        jsr st_show
++        ldx #4
++        lda #C_CYAN
++st_sc:  sta COLRAM+5,x
++        dex
++        bpl st_sc
++        rts
++; ⚠ NO SELF-MODIFYING CODE: this runs from cartridge ROM. Two screens, two
++; fixed addresses, picked by st_which.
++st_show:sta st_which                    ; A = 0 start, 1 QR
++        tax
++        lda st_txl,x
++        sta strp                        ; the text, after the 25 colours
++        lda st_txh,x
++        sta strp+1
++        lda #0
++        sta st_row
++st_r:   lda st_row
++        ldx #0
++        jsr setpos
++        ldx st_row
++        lda st_which
++        bne st_c2
++        lda ST_SCR1,x                   ; this row's colour
++        jmp st_c3
++st_c2:  lda ST_SCR2,x
++st_c3:  tax
++        ldy #39
++st_c:   lda (strp),y
++        sta (sptr),y
++        txa
++        sta (cptr),y
++        dey
++        bpl st_c
++        clc
++        lda strp
++        adc #40
++        sta strp
++        bcc st_nc
++        inc strp+1
++st_nc:  inc st_row
++        lda st_row
++        cmp #25
++        bne st_r
++        rts
++
++st_txl: !byte <(ST_SCR1+25), <(ST_SCR2+25)
++st_txh: !byte >(ST_SCR1+25), >(ST_SCR2+25)
++; ⚠ 38 CHARACTERS, ALL OF ROW 24 (cols 1-38): it is printed over the hint, which grew to 35-37
++; characters on 2026-10-18 and showed through as "NOT WAITINGIT" (found by the board simulator).
++st_s_stuck: !scr "A KEY READS AS HELD - NOT WAITING     ", 0
++!if * - st_s_stuck != 39 { !error "st_s_stuck must cover all 38 columns of row 24" }
++st_s_cia: !scr "CIA1 FAULT - KEYBOARD NOT READ        ", 0
++!if * - st_s_cia != 39 { !error "st_s_cia must cover all 38 columns of row 24" }
++!if * > ST_SCR1 {
++        !error "page 1's code runs into the start screen"
++}
+diff -ruN -x build -x '*.labels' a/src/dramscope.asm b/src/dramscope.asm
+--- a/src/dramscope.asm	2026-10-19 16:57:50.000000000 +0100
++++ b/src/dramscope.asm	2026-11-01 20:16:54.152435095 +0000
+@@ -48,6 +48,8 @@
+ ;   purple   FATAL: screen home page $0400-$07FF unusable
+ ;   orange   FATAL: $DE02 did nothing -- this device cannot leave Ultimax
+ ;   blue     FATAL: $C000-$CFFF unusable, the engine has nowhere to live
++;   brown    FATAL (cartridge): after a reset the Pico did not serve the
++;            engine image back in time (CART patch, p0c_copy)
+ ;   yellow   P1 data bus running
+ ;   cyan     P2 address bus running
+ ;   green    finished, no fault found
+@@ -108,6 +110,7 @@
+ C_BLUE   = 6
+ C_YELLOW = 7
+ C_ORANGE = 8
++C_BROWN  = 9
+ C_LTRED  = 10
+ C_DKGREY = 11
+ C_GREY   = 12
+@@ -230,6 +233,26 @@
+ w_dlo    = WORK+48              ; dec16's working value
+ w_dhi    = WORK+49
+ w_nz     = WORK+50              ; a non-zero digit has been emitted
++w_sg     = WORK+51              ; LOG: 0 nothing sent, 1 session sent, 2 fault sent
++w_sgn    = WORK+52              ; LOG: payload bytes left to send
++w_laddr  = WORK+53              ; LOG: the LATEST bad byte from the march ($FFFF = not
++                                ; known: P6 and the handover do not record one)
++w_lbits  = WORK+55              ; LOG: its bits
++w_sglo   = WORK+56              ; LOG: the bad-byte count last reported
++w_sghi   = WORK+57
++w_sgq    = WORK+58              ; LOG: NEW reports sent this run (at most 4)
++w_beep   = WORK+60              ; CART: the sound already made: 0 none, 1 pass, 2 fail
++w_tod    = WORK+61              ; CART: TOD result, sticky: 0 not yet, $80 ok, $81 failed
++w_todh   = WORK+62              ; CART: scratch, the hours a TOD clock read back
++w_sys    = WORK+63              ; CART: machine checks failed, sticky: 1 SID, 2 CIA1 timers, 8 TOD
++w_rom    = WORK+64              ; CART: 9 bytes, TRANSIENT -- past the stash, sent at once by
++                                ; rom_sums: BASIC, KERNAL, CHAR -- sum lo, sum hi, XOR each
++                                ; (zeroed in cart_start; inside the 64 stashed bytes)
++w_board  = WORK+59              ; CART: the board chosen at start, this power-on only:
++                                ; 0 none (show every board), 1-5 = 326298 250407
++                                ; 250425 250466 250469. ⚠ Inside the 64 stashed bytes:
++                                ; the verdict is drawn after the handover.
++; ⚠ All inside the 64 bytes the handover stashes and restores (HV_WRK).
+ w_phfail = WORK+43              ; ⚠ one bit per phase: has it EVER failed?
+                                 ; (two bytes, nine phases)
+ 
+@@ -611,6 +634,31 @@
+         rts
+ 
+ p0c_copy:
++        ; CART (patch): THE ENGINE IMAGE MUST BE THE ONE SERVED. Between the boot copy
++        ; and P1 the Pico serves other pages in eng_src -- the start screen, the machine
++        ; checks, the keyboard test -- and RESET does not reach the Pico. Pressed there,
++        ; the next boot copied the start screen's code here as the engine and jumped
++        ; into it: a blank screen, the CPU jammed (Carl, 2026-11-01, on Rev B; the
++        ; board simulator, case 19a). pg_tag says which page is up. At power-on it is
++        ; 0 and nothing is asked, so a cartridge without paging boots as before.
++        ; Otherwise ask for page 0 and wait (11 cycles x 65536, ~0.7 s; the Pico
++        ; answers within a few ms). No answer: halt on a BROWN border rather than run
++        ; whatever is there.
++        lda pg_tag
++        beq p0c_eng
++        lda PG_REQ+0                    ; the engine image back, please
++        ldx #0
++        ldy #0
++p0c_pw: lda pg_tag
++        beq p0c_eng
++        dey
++        bne p0c_pw
++        dex
++        bne p0c_pw
++        lda #C_BROWN
++        sta BORDER
++        jmp rom_halt
++p0c_eng:
+ 
+         ; --- copy the engine into proven RAM and go
+         lda #<eng_src
+@@ -681,6 +729,9 @@
+         sta w_errhi
+         sta w_passlo
+         sta w_passhi
++        sta w_sg                        ; LOG: announce the session on the first tick
++        sta w_sgq
++        sta w_board                     ; CART: no board until the start screen says
+         jsr clear_screen
+         jsr draw_chrome
+         jsr map_init
+@@ -735,6 +786,7 @@
+ }
+         lda #$1b                        ; DEN=1 -- display on
+         sta VICCTL1
++        jsr cart_start                  ; CART: the start screen, if the Pico serves one
+ 
+ ; ---------------------------------------------------------------------------
+ ; P1 -- data bus integrity. Walking ones, walking zeroes, both rails, at one
+@@ -1345,6 +1397,57 @@
+         inc w_tick                      ; ⚠ kept: the harness asserts it moves
+         lda #BANK_IO
+         sta CPUPORT
++        jsr psu_watch                   ; CART: +5V high -> stop, now (never returns)
++        ; LOG: the session, once, and the FIRST bad byte, the tick after it is
++        ; found -- within a page, so the log has when it happened, not just
++        ; which run. ROML is readable here: BANK_IO is $37. Clobbers X, Y
++        ; (Y is restored below).
++        lda w_sg
++        bne tk_lg1
++        ldy #SG_START
++        jsr sig_send
++        inc w_sg
++tk_lg1: lda w_sg
++        cmp #2
++        beq tk_lg2a
++        lda w_errlo
++        ora w_errhi
++        beq tk_lg2
++        ldy #SG_FAULT
++        jsr sig_send
++        lda #2
++        sta w_sg
++        bne tk_syn                      ; always: the first one is not "new"
++        ; LOG: a NEW bad byte since the last report -- where, which bits, and the
++        ; count. ⚠ At most 4 a run: a dead chip adds bad bytes every page, and the
++        ; log must not fill with them. The RUN record still has the total.
++tk_lg2: lda w_sg
++tk_lg2a:cmp #2
++        bne tk_lg3
++        lda w_errlo
++        cmp w_sglo
++        bne tk_chg
++        lda w_errhi
++        cmp w_sghi
++        beq tk_lg3
++tk_chg: lda w_sgq
++        cmp #4
++        bcs tk_syn
++        inc w_sgq
++        ldy #SG_NEW
++        jsr sig_send
++tk_syn: lda w_errlo
++        sta w_sglo
++        lda w_errhi
++        sta w_sghi
++        ; ⚠ Only march_fail records w_laddr: P6 and the handover live in a module
++        ; with 17 bytes to spare, and enlarging it would move the PUBLIC layout. So
++        ; once reported, the address goes back to "not known" ($FFFF), and a new bad
++        ; byte found by P6 or the handover is logged with no address -- not a stale one.
++        lda #$ff
++        sta w_laddr
++        sta w_laddr+1
++tk_lg3:
+         ; ⚠⚠ THE RATE COMES FROM A TIMER, NOT FROM THE TICK COUNT. Both
+         ; indicators used to advance once every N pages, which made their
+         ; frequency an emergent property of how fast each phase walks memory --
+@@ -1473,9 +1576,11 @@
+ 
+ ; ---- the wait. ⚠ Nothing may write to the covered regions here.
+ p7_dwell:
++        jsr tod_start                   ; CART: the CIA clocks run through the wait
+         lda #DWELL
+         sta w_dwell
+ p7_dl:  jsr p7_show
++        jsr psu_watch                   ; CART: and once a second through the wait
+         lda #FRAMES
+         sta w_frames
+ p7_fr:  lda RASTER                      ; one pass of raster line $80 is one
+@@ -1498,6 +1603,7 @@
+         bne p7_fr
+         dec w_dwell
+         bne p7_dl
++        jsr tod_check                   ; CART: and are read back after it
+         jsr p7_show
+ 
+         lda #0                          ; ---- verify
+@@ -1959,10 +2065,14 @@
+         lda mptr+1
+         sta w_faddr+1
+ mf_haveaddr:
++        sty w_laddr                     ; LOG: the latest bad byte, too
++        lda mptr+1
++        sta w_laddr+1
+         tya
+         pha
+         lda w_tmp
+         eor w_tmp2                      ; WHICH BITS differ -- this is what
++        sta w_lbits                     ; LOG
+         ora w_bitmask                   ; names the chip, later
+         sta w_bitmask
+         inc w_errlo
+@@ -2087,9 +2197,7 @@
+         beq dg_allbits
+         lda #1
+         sta w_chipok
+-        lda #<s_assy
+-        ldy #>s_assy
+-        jsr prstr
++        jsr cart_label                  ; CART: 8X4164, or the chosen board
+         jmp dg_slots
+ 
+ dg_allbits:
+@@ -2169,7 +2277,7 @@
+         jsr setpos
+         ldx w_tidx
+         ldy #0
+-dg_c2:  lda chips407,x
++dg_c2:  jsr cart_chip                   ; CART: the chosen board's table
+         sta (sptr),y
+         lda #C_YELLOW
+         sta (cptr),y
+@@ -2221,23 +2329,7 @@
+         ; whatever board it is on -- so it can be stated without knowing the
+         ; board. The designators cannot, and are on the bench sheet instead.
+         ; ⚠ w_dmask, NOT w_tmp: the slot loop above destroyed w_tmp with asl.
+-        lda w_dmask
+-        and #$0f
+-        beq dg_n_hi                     ; nothing in the low nibble
+-        lda w_dmask
+-        and #$f0
+-        bne dg_n_both
+-        lda #<s_niblo
+-        ldy #>s_niblo
+-        jmp prstr
+-dg_n_hi:
+-        lda #<s_nibhi
+-        ldy #>s_nibhi
+-        jmp prstr
+-dg_n_both:
+-        lda #<s_nibboth
+-        ldy #>s_nibboth
+-        jmp prstr
++        jmp cart_row24                  ; CART: the two-chip boards, or the board
+ dg_end: rts
+ 
+ 
+@@ -2674,6 +2766,17 @@
+         bne pe_1
+         inc w_passhi
+ pe_1:   jsr draw_passes
++        ; LOG: one record per run, with everything the screen shows.
++        lda CPUPORT
++        pha
++        lda #BANK_IO                    ; ROML readable
++        sta CPUPORT
++        ldy #SG_RUN
++        jsr sig_send
++        lda #0
++        sta w_sgq                       ; LOG: a fresh quota of NEW reports
++        pla
++        sta CPUPORT
+ pass_obs:
+         jsr reset_checklist
+         ; ⚠ THE HARNESS BREAKPOINTS HERE, NOT AT pass_end -- the counter has
+@@ -3269,7 +3372,6 @@
+ ; ⚠ Four bytes per entry, space padded, indexed by bit*4. The designators are
+ ; Assy 250407 ONLY -- schematic 251138, via c64-ice40-ram README §2.2.
+ ; The matching bit labels are generated in draw_diag, not stored.
+-chips407:   !scr "U21 U9  U22 U10 U23 U11 U24 U12 ", 0
+ ; ⚠ Headlines are short because the DETAIL is on the next two rows and the
+ ; lanes are on screen already. "see data lines" told a reader to look at
+ ; something they were already looking at.
+@@ -3290,7 +3392,6 @@
+ ; ⚠ The designators are identical on 326298, 250407 and 250425 -- schematic
+ ; 251138 plus the opencbm reference, which reproduces all eight. The board
+ ; assumption moved to the line below, which had room for it.
+-s_assy:     !scr "LIKELY", 0
+ 
+ eng_end:
+ }
+@@ -3344,9 +3445,6 @@
+ 
+ ; ⚠ These carry the BOARD ASSUMPTION that used to be the row label above, so
+ ; nothing was lost by changing it to "likely". Max 37 chars: cleared to col 38.
+-s_niblo:    !scr "8X4164 ASSUMED. 41464? D0-D3=1 CHIP.", 0
+-s_nibhi:    !scr "8X4164 ASSUMED. 41464? D4-D7=1 CHIP.", 0
+-s_nibboth:  !scr "8X4164 ASSUMED. 41464? 2 CHIPS.", 0
+ 
+ 
+ ; ===========================================================================
+@@ -4097,4 +4195,511 @@
+         !error "handover module does not fit in the pages phv copies"
+ }
+ 
++; ---------------------------------------------------------------------------
++; LOG -- the cartridge's results log (dramscope-cartridge patch).
++; The cartridge's Pico sees only cartridge ROM reads, so a message is a run of
++; them: one read of SIG_HDR+type, then one read of SIG_DAT+byte per payload
++; byte. Nothing else in the image lives at $9E00-$9FFF (guarded at the end of
++; ROML), so nothing else reads there. lda abs,x within one page: no dummy read.
++; ⚠ Needs ROML mapped: CPUPORT = BANK_IO ($37) in 8K mode.
++; ⚠ IN ROML, NOT THE ENGINE: the engine is at its 4 KB ceiling, and every caller
++; (tick, pass_end) already has ROML mapped, so it runs from here. Its own
++; instruction fetches are $8xxx reads -- outside the window, dropped by the PIO.
++; sig_send -- Y = the message's offset in sigtab. Clobbers A, X, Y.
++; ---------------------------------------------------------------------------
++SIG_HDR  = $9e00
++SIG_DAT  = $9f00
++sig_send:
++        cpy #SG_RUN                     ; CART: at the end of each run, a sound when the
++        bne sg_go                       ; verdict changes -- here because this is ROML
++        jsr beep_run                    ; code running with I/O visible (pass_end's
++        jsr stat_show                   ; CART: and row 24's status line, fresh each run
++        ldy #SG_RUN                     ; BANK_IO); it costs the engine nothing
++sg_go:  ldx sigtab,y                    ; type
++        lda SIG_HDR,x
++        iny
++        lda sigtab,y                    ; payload length
++        beq sg_done
++        sta w_sgn
++sg_1:   iny
++        ldx sigtab,y                    ; WORK offset of the next byte
++        lda WORK,x
++        tax
++        lda SIG_DAT,x
++        dec w_sgn
++        bne sg_1
++sg_done:
++        rts
++; ---------------------------------------------------------------------------
++; beep_run -- CART (Carl, 2026-10-17): a sound when the VERDICT CHANGES, not every run --
++; DRAMscope runs until reset, a beep a run would nag. Faults are cumulative, so the
++; verdict only escalates: the first pass gets a ding, the first failing run a buzz, and
++; nothing after. The verdict is read from the border, which verdict has just set
++; (C_GREEN for a pass, C_LTRED for every fault; pass_end follows verdict on every path).
++; SID, with I/O visible: each sound on its OWN voice, gated once and never re-gated --
++; sustain 0, so the decay ends the note with no timing code at all. SID registers are
++; write-only and power up 0 (reset), and DRAMscope uses no other SID register.
++; Clobbers A, X, Y. Never touches RAM but w_beep.
++; ---------------------------------------------------------------------------
++SID      = $d400
++beep_run:
++        lda BORDER
++        and #$0f
++        cmp #C_GREEN
++        bne br_fail
++        lda w_beep
++        bne br_rts                      ; already sounded
++        lda #1
++        ldy #6                          ; voice 1's registers, from the top
++        bne br_play
++br_fail:lda #2
++        cmp w_beep
++        beq br_rts                      ; the buzz already sounded
++        ldy #13                         ; voice 2's
++br_play:sta w_beep
++        lda #$0f                        ; volume full, no filter
++        sta SID+$18
++        ldx #7
++br_l:   lda br_sid,y
++        sta SID,y
++        dey
++        dex
++        bne br_l
++br_rts: rts
++; freq lo/hi (PAL: Fn = Hz * 17.03), pulse lo/hi, control (wave + GATE), AD, SR
++br_sid: !byte $a5, $45, 0, 0, $11, $09, $00     ; pass: 1047 Hz (C6) triangle, ~750 ms decay
++        !byte $51, $07, 0, 0, $21, $0a, $00     ; fail: 110 Hz sawtooth, ~1.5 s decay
++
++; ---------------------------------------------------------------------------
++; tod_start / tod_check -- CART (Carl, 2026-10-17): the two CIAs' time-of-day clocks, timed
++; against RETENTION's 12 s dwell (600 frames, counted on the raster). From the MOS 6526 data
++; sheet: CRA bit 7 = TOD input 50 Hz; CRB bit 7 = 0 so writes set the CLOCK, not the alarm;
++; writing HOURS stops the clock until TENTHS is written; reading HOURS latches the time until
++; TENTHS is read. Both set to 1:00:00.0 at the start of the wait; afterwards each must read
++; hour 1, minute 0 and 9-14 seconds (12.0 expected; 14.4 if the mains is 60 Hz). Reported on
++; the RETENTION row, columns 35-38: "TOD" and a tick, or an X that stays for the session.
++; ⚠ It names no chip: a stopped or wrong clock can be the CIA, or the 50 Hz signal the C64
++; takes from the power supply. Runs with BANK_IO (the dwell's banking). Clobbers A, X.
++; ---------------------------------------------------------------------------
++TOD_ROW  = 17                           ; RETENTION's row (phrow)
++TOD_COL  = 35
++tod_start:
++        lda $dc0e
++        ora #$80
++        sta $dc0e
++        lda $dc0f
++        and #$7f
++        sta $dc0f
++        lda $dd0e
++        ora #$80
++        sta $dd0e
++        lda $dd0f
++        and #$7f
++        sta $dd0f
++        lda #$01
++        sta $dc0b                       ; hours first: the clock stops
++        sta $dd0b
++        lda #0
++        sta $dc0a
++        sta $dd0a
++        sta $dc09
++        sta $dd09
++        sta $dc08                       ; tenths last: it starts again
++        sta $dd08
++        rts
++!macro TOD_READ .b {
++        lda .b+$0b                      ; latches the time
++        sta w_todh
++        ldx .b+$0a                      ; minutes
++        lda .b+$09                      ; seconds
++        pha
++        lda .b+$08                      ; tenths: unlatches
++        pla
++        cpx #0
++        bne tc_bad
++        cmp #$09
++        bcc tc_bad
++        cmp #$15
++        bcs tc_bad
++        lda w_todh
++        cmp #$01
++        bne tc_bad
++}
++tod_check:
++        +TOD_READ $dc00
++        +TOD_READ $dd00
++        lda sys_tag                     ; and the Pico's +5 V verdict: the SYS cell is every
++        bne tc_bad                      ; machine check, not the clocks alone
++        lda w_sys                       ; and the checks made at start (sys_checks)
++        bne tc_bad
++        lda w_tod
++        bne tc_show                     ; $80 stays $80; a failure ($81) stays failed
++        lda #$80
++        sta w_tod
++        bne tc_show
++tc_bad: lda w_tod
++        cmp #$81
++        beq tc_show                     ; already reported
++        lda #$81
++        sta w_tod
++        lda w_sys                       ; the log learns it once: SG_SYS, with TOD's bit
++        ora #8
++        sta w_sys
++        ldy #SG_SYS
++        jsr sig_send
++tc_show:
++        ldx #2
++tc_l:   lda tc_txt,x                    ; "SYS", grey
++        sta SCREEN + TOD_ROW*40 + TOD_COL,x
++        lda #C_GREY
++        sta COLRAM + TOD_ROW*40 + TOD_COL,x
++        dex
++        bpl tc_l
++        lda w_tod
++        lsr                             ; C = failed
++        lda #$7a                        ; the tick ($7A, lower/upper case set)
++        ldx #C_GREEN
++        bcc tc_m
++        lda #CH_X
++        ldx #C_LTRED
++tc_m:   sta SCREEN + TOD_ROW*40 + TOD_COL + 3
++        txa
++        sta COLRAM + TOD_ROW*40 + TOD_COL + 3
++        jmp stat_show
++tc_txt: !scr "SYS"
++
++; ---------------------------------------------------------------------------
++; sys_checks -- CART (2026-10-18, system checks phase 2): the SID and CIA1's timers, once per
++; power-on, from cart_start (I/O visible, interrupts masked at entry). Each must show TIMING
++; that open bus cannot fake -- a missing chip reads back the VIC's last fetch, which varies too.
++; SID [MOS 6581 data sheet]: voice 3 sawtooth with TEST set holds the oscillator at 0, so OSC3
++; ($D41B) reads 0; released at frequency $0200 the 24-bit accumulator gains $200 a cycle and
++; OSC3 (its top byte) one count per 128 cycles: ~8 over the ~1000-cycle wait (5-12 accepted:
++; badlines stretch it). Voice 3 is never gated: no sound. CIA1 [MOS 6526]: timers A and B from
++; $FFFF, counting PHI2; the high byte must fall ~4 over the same wait (3-5 accepted). CIA2's
++; timers drive DRAMscope's flash and are left alone -- CIA2 is checked by its TOD clock.
++; Result in w_sys, and to the log (SG_SYS). Clobbers A, X, Y.
++; ---------------------------------------------------------------------------
++sc_wait:ldx #200                        ; ~1000 cycles
++sc_w:   dex
++        bne sc_w
++        rts
++sys_checks:
++        lda #0
++        sta w_sys
++        lda #$00                        ; voice 3: frequency $0200, sawtooth, TEST held
++        sta SID+$0e
++        lda #$02
++        sta SID+$0f
++        lda #$28
++        sta SID+$12
++        lda SID+$1b
++        bne sc_sbad                     ; TEST must hold it at 0
++        lda #$20                        ; released
++        sta SID+$12
++        lda SID+$1b
++        sta w_todh
++        jsr sc_wait
++        lda SID+$1b
++        sec
++        sbc w_todh
++        cmp #5
++        bcc sc_sbad
++        cmp #13
++        bcc sc_sok
++sc_sbad:lda #1
++        sta w_sys
++sc_sok: lda #0
++        sta SID+$12                     ; voice 3 off
++        ; CIA1 timers A and B: stop, latch $FFFF, force-load, run continuous on PHI2
++        ldx #0
++sc_c:   txa                             ; ⚠ timer registers 2 apart, control registers 1 apart:
++        lsr                             ; CRA $DC0E, CRB $DC0F. Indexing CRB by X wrote $DC10,
++        tay                             ; a mirror of PORT A (the keyboard) -- caught in review
++        lda #0
++        sta $dc0e,y
++        lda #$ff
++        sta $dc04,x                     ; x = 0: TA ($DC04/05), x = 2: TB ($DC06/07)
++        sta $dc05,x
++        lda #$11
++        sta $dc0e,y
++        lda $dc05,x
++        sta w_todh
++        txa
++        pha
++        jsr sc_wait
++        pla
++        tax
++        lda w_todh
++        sec
++        sbc $dc05,x
++        cmp #3
++        bcc sc_cbad
++        cmp #6
++        bcc sc_cok
++sc_cbad:lda w_sys
++        ora #2
++        sta w_sys
++sc_cok: lda #0
++        sta $dc0e,y                     ; stopped again
++        inx
++        inx
++        cpx #4
++        bne sc_c
++        ldy #SG_SYS
++        jmp sig_send
++
++; ---------------------------------------------------------------------------
++; rom_sums -- MOVED TO PAGE 3 (cart_checks.asm, 2026-10-18): ROML had no room for 1.9's RESTORE
++; latch in the tightest test build, and the sums are of use only to a Pico, which is what serves
++; page 3. w_rom stays here, in WORK.
++; ---------------------------------------------------------------------------
++; psu_watch -- CART (Carl, 2026-10-18: "stop the test"): the Pico's +5 V verdict, from tick
++; (every page) and the RETENTION wait (every second). High -> ov_halt, which never returns:
++; testing RAM on a supply that is killing the machine only cooks it further. BANK_IO.
++; ---------------------------------------------------------------------------
++psu_watch:
++        ldx w_phidx                     ; CART: the HEARTBEAT, $9E20 + the phase (2026-10-18): the
++        lda HB_REQ,x                    ; Pico's hang watch. No page crossing ($9E20-$9E28), so one
++                                        ; read. Both callers have X free (tick's header; p7_dl)
++        lda sys_tag
++        lsr                             ; bit 0: measured high
++        bcs ov_halt
++        rts
++; ov_halt -- page 2: the Pico serves page 1's code again with the HALT screen it composed (the
++; reading, what to do) and ST_INFO's halt bit; page 1 shows it, flashes the border red and buzzes
++; until the power is off. ROML has no room for it. No answer: a red border and a dead stop.
++ov_halt:
++        sei
++        lda #BANK_IO
++        sta CPUPORT
++        lda PG_REQ+2
++        lda #2
++        jsr pg_wait
++        bcs ovh_x
++        jmp ST_ENTRY
++ovh_x:  lda #C_RED
++        sta BORDER
++        bne ovh_x
++
++; stat_show -- row 24 = THIS C64's status, composed by the Pico in stat_buf (screen codes, then
++; colours): "+5V 5.0V ROMS OK SID OK CIA OK TOD ", and TOD's state in columns 36-37 from w_tod.
++; Only when the Pico wrote one (VICE and the public suite leave stat_buf zero: no change), and
++; only when row 24 is free -- "RUNS UNTIL YOU RESET." or this line; draw_diag's chip line keeps it.
++stat_show:
++        lda stat_buf+1
++        beq ss_r
++        lda SCREEN+24*40+1
++        cmp #$52                        ; 'R' of RUNS
++        beq ss_go
++        cmp #$2b                        ; '+' of this line
++        bne ss_r
++ss_go:  ldx #37
++ss_l:   lda stat_buf+1,x                ; bit 7: the Pico's "this is wrong", light red
++        ldy #C_GREY
++        cmp #$80
++        bcc ss_c
++        and #$7f
++        ldy #C_LTRED
++ss_c:   sta SCREEN+24*40+1,x
++        tya
++        sta COLRAM+24*40+1,x
++        dex
++        bpl ss_l
++        lda w_tod
++        beq ss_r                        ; not reached yet: the Pico's ".." stands
++        lsr
++        lda #$4f                        ; 'O'
++        ldx #$4b                        ; 'K'
++        ldy #C_GREY
++        bcc ss_m
++        lda #CH_X
++        ldx #$20
++        ldy #C_LTRED
++ss_m:   sta SCREEN+24*40+36
++        stx SCREEN+24*40+37
++        sty COLRAM+24*40+36
++        sty COLRAM+24*40+37
++ss_r:   rts
++
++; type, length, then the WORK offsets of the payload, in order.
++sigtab:
++SG_START = * - sigtab
++        !byte 1, 0
++SG_FAULT = * - sigtab                   ; the first bad byte: where, which bits, which run
++        !byte 2, 5, w_faddr-WORK, w_faddr+1-WORK, w_bitmask-WORK
++        !byte w_passlo-WORK, w_passhi-WORK
++SG_NEW   = * - sigtab                   ; a new bad byte: where, bits, count, run
++        !byte 4, 7, w_laddr-WORK, w_laddr+1-WORK, w_lbits-WORK
++        !byte w_errlo-WORK, w_errhi-WORK, w_passlo-WORK, w_passhi-WORK
++SG_SYS   = * - sigtab                   ; CART: the machine checks failed (w_sys)
++        !byte 6, 1, w_sys-WORK
++SG_ROM   = * - sigtab                   ; CART: the ROM sums (w_rom, 9 bytes)
++        !byte 7, 9, w_rom-WORK, w_rom+1-WORK, w_rom+2-WORK, w_rom+3-WORK, w_rom+4-WORK
++        !byte w_rom+5-WORK, w_rom+6-WORK, w_rom+7-WORK, w_rom+8-WORK
++SG_RUN   = * - sigtab                   ; end of a run: the screen's numbers
++        !byte 3, 13, w_passlo-WORK, w_passhi-WORK, w_errlo-WORK, w_errhi-WORK
++        !byte w_faddr-WORK, w_faddr+1-WORK, w_bitmask-WORK, w_dbmask-WORK
++        !byte w_ablo-WORK, w_abhi-WORK, w_phfail-WORK, w_phfail+1-WORK
++        !byte w_colbad-WORK
++
++; ---------------------------------------------------------------------------
++; CART -- the start screen (dramscope-cartridge patch). See CARTRIDGE-SPEC §1.5c.
++; PAGING: the engine image (eng_src, 4 KB) is needed only by the boot copy and
++; the handover's restore, so between them the Pico can serve something else
++; there. One read of PG_REQ+p asks for page p; the Pico swaps it in and then
++; sets pg_tag to p. Page 1 is the start screen (cart_start.asm, assembled at
++; eng_src); page 0 is the engine image itself, and MUST be back before P1.
++; Called once, from the engine, display on, ROML mapped ($37).
++; ---------------------------------------------------------------------------
++PG_REQ   = $9e10                        ; the log window: never logged
++HB_REQ   = $9e20                        ; + phase: the heartbeat, never logged
++ST_ENTRY = eng_src                      ; page 1's code starts here
++
++cart_start:
++        lda #0                          ; no sound made yet (beep_run)
++        sta w_beep
++        sta w_tod                       ; no TOD result yet
++        jsr sys_checks                  ; the SID and CIA1 timers, once, before the start screen
++        lda PG_REQ+3                    ; the machine checks (page 3, cart_checks.asm): CIA
++        lda #3                          ; registers, CIA2 timers, the ROM sums, PAL/NTSC -- sent
++                                        ; to the Pico, which redraws the start screen before page 1
++        jsr pg_wait
++        bcs cs_nock                     ; no answer (a Pico without page 3): carry on without
++        jsr ST_ENTRY
++cs_nock:lda PG_REQ+1                    ; the start screen, please
++        lda #1
++        jsr pg_wait
++        bcs cs_none                     ; no answer: no start screen, verdict A
++        jsr ST_ENTRY
++        lda PG_REQ+0                    ; and the engine image back
++        lda #0
++        jsr pg_wait
++        bcs cs_fatal
++        ; the start screen drew over DRAMscope's screen: redraw it NOW, with page 0
++        ; back -- draw_chrome reads s_running from the paged region (2026-10-16)
++        jsr clear_screen
++        jsr draw_chrome
++        jsr map_init
++        jmp stat_show                   ; row 24: this C64's status, from the Pico
++cs_none:jmp stat_show
++        ; ⚠ Without the engine image the next handover restores garbage into
++        ; the engine. Stop, and say why, rather than run on.
++cs_fatal:
++        lda #C_PURPLE
++        sta BORDER
++        lda #V_ROW+3
++        sta w_row
++        lda #1
++        sta w_col
++        lda #C_WHITE
++        sta w_col2
++        lda #<cs_s
++        ldy #>cs_s
++        jsr prstr
++cs_halt:jmp cs_halt
++cs_s:   !scr "CARTRIDGE FAULT - POWER CYCLE", 0
++
++; pg_wait -- A = page. Carry clear once pg_tag says A, set after ~1 s.
++pg_wait:
++        ldx #50
++pw_1:   cmp pg_tag
++        beq pw_ok
++        pha
++        jsr ls_frame
++        pla
++        dex
++        bne pw_1
++        sec
++        rts
++pw_ok:  clc
++        rts
++pg_tag: !byte 0                         ; ⚠ WRITTEN BY THE PICO: the page now served
++stat_buf:!fill 39, 0                    ; ⚠ WRITTEN BY THE PICO: row 24's status line, screen
++                                        ; codes, cols 1-38 at +1; bit 7 = light red; zero = no Pico
++sys_tag:!byte 0                         ; ⚠ WRITTEN BY THE PICO: the C64 +5 V, sticky --
++                                        ; bit 0 measured high, bit 1 low (main.c psu_poll)
++
++; one frame: raster line 250 comes once a frame, PAL and NTSC alike
++ls_frame:
++        lda RASTER
++        cmp #250
++        bne ls_frame
++ls_fw:  lda RASTER
++        cmp #250
++        beq ls_fw
++        rts
++
++; --- the verdict, rows 23 and 24 (draw_diag; ROML is mapped when it runs) ---
++; ⚠ From test/chart.py's table, the same source as the printed chart. The three
++; 8 x 4164 boards share one mapping; the two 41464 boards are REVERSED relative
++; to each other, which no rule predicts.
++; cart_label -- prints row 23's label at w_row/w_col: 8X4164, or the board.
++cart_label:
++        ldx w_board
++        lda bd_lo,x
++        ldy bd_hi,x
++        jmp prstr
++bd_lo:  !byte <bd_0, <bd_1, <bd_2, <bd_3, <bd_4, <bd_5
++bd_hi:  !byte >bd_0, >bd_1, >bd_2, >bd_3, >bd_4, >bd_5
++bd_0:   !scr "8X4164", 0
++bd_1:   !scr "326298", 0
++bd_2:   !scr "250407", 0
++bd_3:   !scr "250425", 0
++bd_4:   !scr "250466", 0
++bd_5:   !scr "250469", 0
++
++; cart_chip -- A = byte X of the chosen board's table. Keeps X and Y.
++cart_chip:
++        lda w_board
++        cmp #4
++        bcs cc_two
++        lda chips407,x
++        rts
++cc_two: bne cc_469
++        lda chips466,x
++        rts
++cc_469: lda chips469,x
++        rts
++; ⚠ Four bytes per bit, D0 first. chips407 keeps its name and text: test/chart.py
++; checks it against the chart.
++chips407:   !scr "U21 U9  U22 U10 U23 U11 U24 U12 ", 0
++chips466:   !scr "U10 U10 U10 U10 U9  U9  U9  U9  ", 0
++chips469:   !scr "U10 U10 U10 U10 U11 U11 U11 U11 ", 0
++
++; cart_row24 -- row 24, after the chips: the two-chip boards for the failing
++; nibbles (no board chosen), or BOARD CHOSEN AT START (so a wrong pick shows).
++; w_row/w_col/w_col2 are set by draw_diag.
++cart_row24:
++        lda w_board
++        beq cr_a
++        lda #C_GREY
++        sta w_col2
++        lda #<cr_s_b
++        ldy #>cr_s_b
++        jmp prstr
++cr_a:   lda w_dmask
++        and #$0f
++        beq cr_hi                       ; nothing in D0-D3
++        lda w_dmask
++        and #$f0
++        bne cr_both
++        lda #<cr_s_lo
++        ldy #>cr_s_lo
++        jmp prstr
++cr_hi:  lda #<cr_s_hi
++        ldy #>cr_s_hi
++        jmp prstr
++cr_both:lda #<cr_s_2
++        ldy #>cr_s_2
++        jmp prstr
++cr_s_lo:!scr "2X41464: U10 ON 250466, U10 ON 250469", 0
++cr_s_hi:!scr "2X41464: U9 ON 250466, U11 ON 250469", 0
++cr_s_2: !scr "2X41464: BOTH CHIPS ON EITHER BOARD", 0
++cr_s_b: !scr "BOARD CHOSEN AT START", 0
++
++; LOG: the signal window must stay empty of code and data.
++!if * > SIG_HDR {
++        !error "ROML has grown into the log's signal window at $9E00"
++}
+         !fill $a000 - *, $ff
+diff -ruN -x build -x '*.labels' a/test/check.py b/test/check.py
+--- a/test/check.py	2026-10-19 16:57:50.000000000 +0100
++++ b/test/check.py	2026-11-01 20:16:44.254370801 +0000
+@@ -299,7 +299,7 @@
+       "errcount": 0,
+       "checklist": cl(0),
+       "bits":  " BITS                   D3",
+-      "chips": " LIKELY                 U10"}),
++      "chips": " 8X4164                 U10"}),
+     ("A5 faulty -- one X in the low address lane, data lane clean",
+      "dramscope_fab.crt",  "pass_obs",     "LTRED", "########", "########", "##X#####",
+      {"redpages": 9,
+@@ -315,8 +315,8 @@
+       "row0": "**#*****########", "rowC": "****************", "page40": "X",
+       "errors": "1",
+       "bits":  " BITS                               D0",
+-      "chips": " LIKELY                             U21",
+-      "caveat": " 8X4164 ASSUMED. 41464? D0-D3=1 CHIP."}),
++      "chips": " 8X4164                             U21",
++      "caveat": " 2X41464: U10 ON 250466, U10 ON 250469"}),
+     # ⚠ The one a real device might actually hit. A Kung Fu Flash that ignores
+     # $DE02 must SAY SO, not hang in Ultimax pretending to test 64 KB.
+     # ⚠ P4 is a SEPARATE engine with its own read paths, so it needs its own
+@@ -328,7 +328,7 @@
+       "checklist": cl(3),
+       "errors": "1",
+       "bits":  " BITS   D7",
+-      "chips": " LIKELY U12"}),
++      "chips": " 8X4164 U12"}),
+     # ⚠ P5 is a third engine again -- its own pattern generator and read path.
+     # One bit wrong at $6071, on the topographical verify pass.
+     ("topographical pass catches a disturbed cell -- page $60, D6",
+@@ -338,7 +338,7 @@
+       "checklist": cl(4),
+       "errors": "6",
+       "bits":  " BITS       D6",
+-      "chips": " LIKELY     U24"}),
++      "chips": " 8X4164     U24"}),
+     # ⚠ P6 is a fourth engine again -- registers-only, self-modifying, and the
+     # only one that runs with its own stack under test. One bad byte at $0140.
+     ("zero page / stack phase catches a bad stack byte",
+@@ -348,7 +348,7 @@
+       "checklist": cl(5),
+       "errors": "1",
+       "bits":  " BITS                       D2",
+-      "chips": " LIKELY                     U22"}),
++      "chips": " 8X4164                     U22"}),
+     # ⚠ The handover is a FIFTH engine, and the only one that marches the
+     # region the display is standing on. One bad byte at $0555.
+     ("handover catches a fault in the screen's own memory",
+@@ -360,7 +360,7 @@
+       "checklist": cl(6),
+       "errors": "1",
+       "bits":  " BITS               D4",
+-      "chips": " LIKELY             U23"}),
++      "chips": " 8X4164             U23"}),
+     # ⚠ P7 is the only phase where the fault appears AFTER a wait rather than
+     # during a write/read pair. One cell forgets a bit over the dwell.
+     ("retention: a cell that forgets a bit over 12 seconds",
+@@ -370,7 +370,7 @@
+       "checklist": cl(7),
+       "errors": "1",
+       "bits":  " BITS           D5",
+-      "chips": " LIKELY         U11"}),
++      "chips": " 8X4164         U11"}),
+     # ⚠ Colour RAM is a DIFFERENT CHIP. Its verdict is its own, its label goes
+     # red, and it must NOT appear in the DRAM bad-byte count or name a 4164.
+     ("colour ram fault -- own verdict, and no DRAM blamed",
+@@ -409,11 +409,11 @@
+     ("D4-D7 bad -- must say the HIGH nibble is one chip",
+      "dramscope_fnhi.crt", "pass_obs", "LTRED", "########", "########", "########",
+      {"redpages": 1, "errcount": 1, "checklist": cl(2), "errors": "1",
+-      "caveat": " 8X4164 ASSUMED. 41464? D4-D7=1 CHIP."}),
++      "caveat": " 2X41464: U9 ON 250466, U11 ON 250469"}),
+     ("D0 and D4 bad -- must say TWO chips, not one",
+      "dramscope_fnbo.crt", "pass_obs", "LTRED", "########", "########", "########",
+      {"redpages": 1, "errcount": 1, "checklist": cl(2), "errors": "1",
+-      "caveat": " 8X4164 ASSUMED. 41464? 2 CHIPS."}),
++      "caveat": " 2X41464: BOTH CHIPS ON EITHER BOARD"}),
+     ("bad scratch byte, memory fitted -- STEADY red",
+      "dramscope_fscr.crt", "rom_halt", "RED", None, None, None, None),
+ ]
+diff -ruN -x build -x '*.labels' a/test/golden/dramscope_fab.txt b/test/golden/dramscope_fab.txt
+--- a/test/golden/dramscope_fab.txt	2026-10-19 16:57:50.000000000 +0100
++++ b/test/golden/dramscope_fab.txt	2026-11-01 20:16:44.254535859 +0000
+@@ -15,7 +15,7 @@
+ B ################ LOW MEMORY   OK
+ C **************** OWN MEMORY   OK
+ D ################ COLOUR RAM   OK
+-E ################ RETENTION    OK
++E ################ RETENTION    OK SYS?
+ F ################
+  64K MAP: #=FULL *=LIGHTER X=BAD   1.9
+ ----------------------------------------
+diff -ruN -x build -x '*.labels' a/test/golden/dramscope_fall.txt b/test/golden/dramscope_fall.txt
+--- a/test/golden/dramscope_fall.txt	2026-10-19 16:57:50.000000000 +0100
++++ b/test/golden/dramscope_fall.txt	2026-11-01 20:16:44.254583609 +0000
+@@ -15,7 +15,7 @@
+ B ################ LOW MEMORY   OK
+ C **************** OWN MEMORY   OK
+ D ################ COLOUR RAM   OK
+-E ################ RETENTION    OK
++E ################ RETENTION    OK SYS?
+ F ################
+  64K MAP: #=FULL *=LIGHTER X=BAD   1.9
+ ----------------------------------------
+diff -ruN -x build -x '*.labels' a/test/golden/dramscope_fcol.txt b/test/golden/dramscope_fcol.txt
+--- a/test/golden/dramscope_fcol.txt	2026-10-19 16:57:50.000000000 +0100
++++ b/test/golden/dramscope_fcol.txt	2026-11-01 20:16:44.254626015 +0000
+@@ -15,7 +15,7 @@
+ B ################ LOW MEMORY   OK
+ C **************** OWN MEMORY   OK
+ D ################ COLOUR RAM   X
+-E ################ RETENTION    OK
++E ################ RETENTION    OK SYS?
+ F ################
+  64K MAP: #=FULL *=LIGHTER X=BAD   1.9
+ ----------------------------------------
+diff -ruN -x build -x '*.labels' a/test/golden/dramscope_fdb.txt b/test/golden/dramscope_fdb.txt
+--- a/test/golden/dramscope_fdb.txt	2026-10-19 16:57:50.000000000 +0100
++++ b/test/golden/dramscope_fdb.txt	2026-11-01 20:16:44.254674634 +0000
+@@ -15,11 +15,11 @@
+ B ################ LOW MEMORY   OK
+ C **************** OWN MEMORY   OK
+ D ################ COLOUR RAM   OK
+-E ################ RETENTION    OK
++E ################ RETENTION    OK SYS?
+ F ################
+  64K MAP: #=FULL *=LIGHTER X=BAD   1.9
+ ----------------------------------------
+  DATA LINE FAULT.
+  BITS                   D3
+- LIKELY                 U10
+- 8X4164 ASSUMED. 41464? D0-D3=1 CHIP.
++ 8X4164                 U10
++ 2X41464: U10 ON 250466, U10 ON 250469
+diff -ruN -x build -x '*.labels' a/test/golden/dramscope_fhv.txt b/test/golden/dramscope_fhv.txt
+--- a/test/golden/dramscope_fhv.txt	2026-10-19 16:57:50.000000000 +0100
++++ b/test/golden/dramscope_fhv.txt	2026-11-01 20:16:44.254718922 +0000
+@@ -15,11 +15,11 @@
+ B ################ LOW MEMORY   OK
+ C **************** OWN MEMORY   X
+ D ################ COLOUR RAM   OK
+-E ################ RETENTION    OK
++E ################ RETENTION    OK SYS?
+ F ################
+  64K MAP: #=FULL *=LIGHTER X=BAD   1.9
+ ----------------------------------------
+  MEMORY FAULT, FIRST BAD BYTE AT $7774
+  BITS               D4
+- LIKELY             U23
+- 8X4164 ASSUMED. 41464? D4-D7=1 CHIP.
++ 8X4164             U23
++ 2X41464: U9 ON 250466, U11 ON 250469
+diff -ruN -x build -x '*.labels' a/test/golden/dramscope_flr.txt b/test/golden/dramscope_flr.txt
+--- a/test/golden/dramscope_flr.txt	2026-10-19 16:57:50.000000000 +0100
++++ b/test/golden/dramscope_flr.txt	2026-11-01 20:16:44.254761951 +0000
+@@ -15,11 +15,11 @@
+ B ################ LOW MEMORY   OK
+ C **************** OWN MEMORY   OK
+ D ################ COLOUR RAM   OK
+-E ################ RETENTION    OK
++E ################ RETENTION    OK SYS?
+ F ################
+  64K MAP: #=FULL *=LIGHTER X=BAD   1.9
+ ----------------------------------------
+  MEMORY FAULT, FIRST BAD BYTE AT $5012
+  BITS   D7
+- LIKELY U12
+- 8X4164 ASSUMED. 41464? D4-D7=1 CHIP.
++ 8X4164 U12
++ 2X41464: U9 ON 250466, U11 ON 250469
+diff -ruN -x build -x '*.labels' a/test/golden/dramscope_fmem.txt b/test/golden/dramscope_fmem.txt
+--- a/test/golden/dramscope_fmem.txt	2026-10-19 16:57:50.000000000 +0100
++++ b/test/golden/dramscope_fmem.txt	2026-11-01 20:16:44.254805824 +0000
+@@ -15,11 +15,11 @@
+ B ################ LOW MEMORY   OK
+ C **************** OWN MEMORY   OK
+ D ################ COLOUR RAM   OK
+-E ################ RETENTION    OK
++E ################ RETENTION    OK SYS?
+ F ################
+  64K MAP: #=FULL *=LIGHTER X=BAD   1.9
+ ----------------------------------------
+  MEMORY FAULT, FIRST BAD BYTE AT $4037
+  BITS                               D0
+- LIKELY                             U21
+- 8X4164 ASSUMED. 41464? D0-D3=1 CHIP.
++ 8X4164                             U21
++ 2X41464: U10 ON 250466, U10 ON 250469
+diff -ruN -x build -x '*.labels' a/test/golden/dramscope_fnbo.txt b/test/golden/dramscope_fnbo.txt
+--- a/test/golden/dramscope_fnbo.txt	2026-10-19 16:57:50.000000000 +0100
++++ b/test/golden/dramscope_fnbo.txt	2026-11-01 20:16:44.254850020 +0000
+@@ -15,11 +15,11 @@
+ B ################ LOW MEMORY   OK
+ C **************** OWN MEMORY   OK
+ D ################ COLOUR RAM   OK
+-E ################ RETENTION    OK
++E ################ RETENTION    OK SYS?
+ F ################
+  64K MAP: #=FULL *=LIGHTER X=BAD   1.9
+ ----------------------------------------
+  MEMORY FAULT, FIRST BAD BYTE AT $4863
+  BITS               D4              D0
+- LIKELY             U23             U21
+- 8X4164 ASSUMED. 41464? 2 CHIPS.
++ 8X4164             U23             U21
++ 2X41464: BOTH CHIPS ON EITHER BOARD
+diff -ruN -x build -x '*.labels' a/test/golden/dramscope_fnhi.txt b/test/golden/dramscope_fnhi.txt
+--- a/test/golden/dramscope_fnhi.txt	2026-10-19 16:57:50.000000000 +0100
++++ b/test/golden/dramscope_fnhi.txt	2026-11-01 20:16:44.254894945 +0000
+@@ -15,11 +15,11 @@
+ B ################ LOW MEMORY   OK
+ C **************** OWN MEMORY   OK
+ D ################ COLOUR RAM   OK
+-E ################ RETENTION    OK
++E ################ RETENTION    OK SYS?
+ F ################
+  64K MAP: #=FULL *=LIGHTER X=BAD   1.9
+ ----------------------------------------
+  MEMORY FAULT, FIRST BAD BYTE AT $4421
+  BITS   D7  D6  D5  D4
+- LIKELY U12 U24 U11 U23
+- 8X4164 ASSUMED. 41464? D4-D7=1 CHIP.
++ 8X4164 U12 U24 U11 U23
++ 2X41464: U9 ON 250466, U11 ON 250469
+diff -ruN -x build -x '*.labels' a/test/golden/dramscope_fpla.txt b/test/golden/dramscope_fpla.txt
+--- a/test/golden/dramscope_fpla.txt	2026-10-19 16:57:50.000000000 +0100
++++ b/test/golden/dramscope_fpla.txt	2026-11-01 20:16:44.254935249 +0000
+@@ -15,7 +15,7 @@
+ B ################ LOW MEMORY   OK
+ C **************** OWN MEMORY   OK
+ D ################ COLOUR RAM   OK
+-E ################ RETENTION    OK
++E ################ RETENTION    OK SYS?
+ F ################
+  64K MAP: #=FULL *=LIGHTER X=BAD   1.9
+ ----------------------------------------
+diff -ruN -x build -x '*.labels' a/test/golden/dramscope_fret.txt b/test/golden/dramscope_fret.txt
+--- a/test/golden/dramscope_fret.txt	2026-10-19 16:57:50.000000000 +0100
++++ b/test/golden/dramscope_fret.txt	2026-11-01 20:16:44.254979992 +0000
+@@ -15,11 +15,11 @@
+ B ################ LOW MEMORY   OK
+ C **************** OWN MEMORY   OK
+ D ################ COLOUR RAM   OK
+-E ################ RETENTION    X
++E ################ RETENTION    X  SYS?
+ F ################
+  64K MAP: #=FULL *=LIGHTER X=BAD   1.9
+ ----------------------------------------
+  MEMORY FAULT, FIRST BAD BYTE AT $7023
+  BITS           D5
+- LIKELY         U11
+- 8X4164 ASSUMED. 41464? D4-D7=1 CHIP.
++ 8X4164         U11
++ 2X41464: U9 ON 250466, U11 ON 250469
+diff -ruN -x build -x '*.labels' a/test/golden/dramscope_ftop.txt b/test/golden/dramscope_ftop.txt
+--- a/test/golden/dramscope_ftop.txt	2026-10-19 16:57:50.000000000 +0100
++++ b/test/golden/dramscope_ftop.txt	2026-11-01 20:16:44.255022539 +0000
+@@ -15,11 +15,11 @@
+ B ################ LOW MEMORY   OK
+ C **************** OWN MEMORY   OK
+ D ################ COLOUR RAM   OK
+-E ################ RETENTION    OK
++E ################ RETENTION    OK SYS?
+ F ################
+  64K MAP: #=FULL *=LIGHTER X=BAD   1.9
+ ----------------------------------------
+  MEMORY FAULT, FIRST BAD BYTE AT $6071
+  BITS       D6
+- LIKELY     U24
+- 8X4164 ASSUMED. 41464? D4-D7=1 CHIP.
++ 8X4164     U24
++ 2X41464: U9 ON 250466, U11 ON 250469
+diff -ruN -x build -x '*.labels' a/test/golden/dramscope_fzp.txt b/test/golden/dramscope_fzp.txt
+--- a/test/golden/dramscope_fzp.txt	2026-10-19 16:57:50.000000000 +0100
++++ b/test/golden/dramscope_fzp.txt	2026-11-01 20:16:44.255066170 +0000
+@@ -15,11 +15,11 @@
+ B ################ LOW MEMORY   X
+ C **************** OWN MEMORY   OK
+ D ################ COLOUR RAM   OK
+-E ################ RETENTION    OK
++E ################ RETENTION    OK SYS?
+ F ################
+  64K MAP: #=FULL *=LIGHTER X=BAD   1.9
+ ----------------------------------------
+  MEMORY FAULT, FIRST BAD BYTE AT $0140
+  BITS                       D2
+- LIKELY                     U22
+- 8X4164 ASSUMED. 41464? D0-D3=1 CHIP.
++ 8X4164                     U22
++ 2X41464: U10 ON 250466, U10 ON 250469
+diff -ruN -x build -x '*.labels' a/test/golden/dramscope.txt b/test/golden/dramscope.txt
+--- a/test/golden/dramscope.txt	2026-10-19 16:57:50.000000000 +0100
++++ b/test/golden/dramscope.txt	2026-11-01 20:16:44.255110315 +0000
+@@ -15,7 +15,7 @@
+ B ################ LOW MEMORY   OK
+ C **************** OWN MEMORY   OK
+ D ################ COLOUR RAM   OK
+-E ################ RETENTION    OK
++E ################ RETENTION    OK SYS?
+ F ################
+  64K MAP: #=FULL *=LIGHTER X=BAD   1.9
+ ----------------------------------------

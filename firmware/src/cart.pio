@@ -1,0 +1,62 @@
+; DRAMscope cartridge -- serve the 16 KB cartridge image to the C64 with no CPU in the path.
+;
+; Technique: One ROM's "CPU-less serving" (Piers Finlayson, MIT; PROVENANCE S16) --
+; a PIO reads the address pins continuously, DMA looks the byte up, a PIO drives it,
+; and a third PIO controls only the data pins' direction. Adapted to this board:
+;
+;   D0-D7   GP0-GP7    data, driven by addr_to_data's partner data_out
+;   A0-A13  GP8-GP21   address (A13 picks ROML/ROMH: $8000 -> 0, $E000 -> 1)
+;   RD#     GP22       from U1 (74HCT00): LOW only on a READ of ROML or ROMH
+;
+; The data byte goes out through a PIO TX FIFO, NOT through SIO GPIO_OUT as in One
+; ROM: a byte write to GPIO_OUT is replicated into every lane, and on a Pico 2 that
+; would toggle GP23 (the SMPS mode pin) and GP25 (the LED) with the data bus --
+; CARTRIDGE-SPEC G12. A PIO only ever touches the pins it was given.
+
+; --- address sampler -------------------------------------------------------------
+; Shifts LEFT, autopush at 32: ISR = (Y[17:0] << 14) | A[13:0]. Y holds the 16 KB-
+; aligned table's base >> 14, so each pushed word IS the SRAM address of the byte.
+; 4 cycles per sample (the [2]) so the DMA chain keeps up; One ROM uses the same pace.
+.program addr_sampler
+.wrap_target
+    in y, 18
+    in pins, 14 [2]
+.wrap
+
+; --- data out ---------------------------------------------------------------------
+; Autopull at 8: each byte DMA writes to the TX FIFO goes straight to GP0-GP7. Values
+; only -- whether the pins drive at all is oe_control's job.
+.program data_out
+.wrap_target
+    out pins, 8
+.wrap
+
+; --- output enable ------------------------------------------------------------------
+; in_base = GP22 (RD#). Drive the data pins while RD# is LOW, release them the moment
+; it rises. `mov pindirs` acts on this SM's OUT group, set to GP0-GP7.
+.program oe_control
+.wrap_target
+    wait 0 pin 0
+    mov pindirs, ~null
+    wait 1 pin 0
+    mov pindirs, null
+.wrap
+
+; --- results log ----------------------------------------------------------------------
+; ONE sample per cartridge ROM read (RD# low), pushed ONLY if it is in the log window
+; $9E00-$9FFF: A13..A9 = 0,1,1,1,1, which is 15 in X with A9 as bit 0. Y holds 15,
+; loaded by main.c. Everything else -- the C64 running code out of ROML at power-on,
+; ROMH fetches -- is dropped here, so it costs no FIFO, DMA or CPU time.
+; in_base = GP8 (A0). OUT shifts right (A0 first), IN shifts left, autopush at 14:
+; each pushed word is A13..A0. DRAMscope's side: firmware/patches/01-results-log.patch.
+.program log_reads
+.wrap_target
+    wait 0 gpio 22          ; RD# low: a read of ROML or ROMH
+    mov osr, pins           ; A0 upwards
+    out null, 9             ; drop A0-A8
+    out x, 5                ; A9-A13
+    jmp x!=y done           ; not the window
+    in pins, 14             ; A13..A0 -> RX FIFO
+done:
+    wait 1 gpio 22          ; one read, one sample
+.wrap

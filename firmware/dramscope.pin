@@ -1,0 +1,17 @@
+# The DRAMscope release this cartridge serves -- read by firmware/build.sh.
+#
+# ⚠ A TAG, NOT A BUILD DIRECTORY. The firmware used to embed whatever was in
+# ~/Projects/dramscope/build at the time, which could be an afternoon's
+# uncommitted work. Now it is exactly this public release, plus the patches in
+# firmware/patches/ (Carl, 2026-10-14: "extensively the same, at least
+# initially, with the USB logging being a patch").
+#
+# The checksums are of the PUBLISHED release assets (gh release download),
+# not of a local build: with no patches, build.sh requires the
+# image it builds from the tag to be byte-identical to what was released.
+# 1.9 (2026-10-19, the RESTORE fix): released -- b458b55, tag v1.9. Checksums from its published
+# assets (gh release download v1.9, 2026-10-19), each identical to the local build.
+DRAMSCOPE_TAG=v1.9
+ROML_MD5=1c0ae195511a1fdc02dee02eb13165b9
+ROMH_MD5=9084ab314261a397ca648b7efd7049d6
+CRT_MD5=da0cc300ccb6c815de84d0b6448f2fc4

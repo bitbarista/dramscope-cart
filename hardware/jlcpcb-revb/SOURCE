@@ -1,0 +1,6 @@
+board_md5: d1d9e14aa64caaa302fbb3a308ca6a87
+gerbers_zip_md5: ea2754bc42b99a74a435edf4985e77ec
+generated: 2026-10-16T16:16:32+01:00
+note: board_md5 is the board file as ordered. ../dramscope-cart.kicad_pcb differs from it only in
+  a title-block comment (the licence line); gerbers regenerated from it with KiCad 9.0.8 match
+  this zip byte for byte apart from their creation dates.

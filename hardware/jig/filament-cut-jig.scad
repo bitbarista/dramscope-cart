@@ -24,7 +24,7 @@
 //      lp_len() from the stop, and the kerf comes off the stock, not the piece.
 //   4. Lift the piece out past the guide block (or turn the jig over). Repeat 2-3 for the next one.
 //   In the case, the top end lies flush (angled cuts: turn the piece until it does); the bottom end is
-//   then flat over the LED, LP_TIP_Z - LP_LED_TOP = 0.5 mm above it.
+//   then flat over the LED, LP_TIP_Z - LP_LED_TOP = 1.5 mm above it (clear of it as the top half slides on).
 //
 // Printed as modelled (flat, top up): the slot, the groove and the stop are vertical walls, no overhangs.
 use <../../case/dramscope-case.scad>

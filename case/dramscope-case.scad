@@ -601,7 +601,7 @@ module rail_cuts() { rail_cuts_side(1, HOOKS_PLUS); rail_cuts_side(-1, HOOKS_MIN
 // (LP_TUBE_Z0); the last ~2 mm of filament reaches the LED bare (0.63 mm clear of the
 // socket's back face). Fitting: cut a long piece flat, fit the top half, push the filament
 // down the bore until it touches the LED, mark it at the top face; take the top half off,
-// pull the filament 0.5 mm back up the bore, refit, and trim the top flush. Glue on the side
+// pull the filament 1.5 mm back up the bore, refit, and trim the top flush. Glue on the side
 // of the strand only (cyanoacrylate fogs clear plastic).
 // Rev B (2026-10-15): gen_pcb.py rotation 0, centre (15.35, 46.45): case x = 15.35 + x_pico,
 // case y = 46.45 + y_pico. The LED is 67 mm from the mouth -- well outside the C64 -- so the pipe
@@ -610,7 +610,9 @@ module rail_cuts() { rail_cuts_side(1, HOOKS_PLUS); rail_cuts_side(-1, HOOKS_MIN
 LP_X = 15.35 - 5.7;                // LED centre, case coords (Pico x -5.7, y 20.7)
 LP_Y = 46.45 + 20.7;
 LP_LED_TOP = 1.69;
-LP_TIP_Z = LP_LED_TOP + 0.5;       // filament tip, 0.5 mm above the LED
+LP_TIP_Z = LP_LED_TOP + 1.5;       // filament tip, 1.5 mm above the LED. Was 0.5: the top half
+                                   // goes on lowered SLIDE_D back and slides forward, and the
+                                   // tip wiped the LED on the way (Carl, 2026-12-13)
 LP_TILT = 90;                      // from horizontal. Rev A leaned back at 55 to exit outside the
                                    // C64; Rev B's LED is already outside, so straight up
 LP_BORE = 2.2;                     // 1.75 filament. Was 1.95: printed, too tight to push in and turn (Carl, 2026-10-16)

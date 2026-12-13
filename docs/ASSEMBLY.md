@@ -54,7 +54,7 @@ The case is in [`case/`](../case/): print the Rev B top, bottom and reset cap fr
 The source is `case/dramscope-case.scad` (OpenSCAD).
 
 - **Light pipe.** Cut a piece of 1.75 mm clear filament with the jig in
-  [`hardware/jig/`](../hardware/jig/) (`filament-cut-jig.stl`; it cuts the 7.81 mm the Rev B
+  [`hardware/jig/`](../hardware/jig/) (`filament-cut-jig.stl`; it cuts the 6.81 mm the Rev B
   case needs), and push it into the vertical bore in the top half over the Pico's LED. The
   instructions are at the top of `filament-cut-jig.scad`.
 - **Reset cap.** It sits on SW1's plunger in the top half's pocket.

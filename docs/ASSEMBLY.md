@@ -33,8 +33,13 @@ If you are soldering the surface-mount parts yourself, work lowest parts first:
 2. Q1, then C1–C4, R1, R3 and R2, then D1.
 3. **Before the Pico:** with a meter on the bare board, check there is no short from the C64's
    +5 V to GND, or from 3V3 to GND.
-4. A1, the Pico 2, flat on its pads with its USB socket at the top end of the board. Solder the
-   castellations.
+4. A1, the Pico 2, flat on its pads with its USB socket at the top end of the board. The Pico
+   can slide on its pads until the first joint holds it, so position it with the printed jig,
+   [`hardware/jig/pico-jig.stl`](../hardware/jig/): lay the jig over the board with its lips round
+   the board edges, drop the Pico into the pocket with the USB socket in the notch, and tack
+   pins 1 and 21 through the two windows. Lift the jig off and solder the remaining
+   castellations. The jig touches only bare board, so it fits whether the surface-mount parts
+   are on or not.
 5. SW1 last.
 
 ## Firmware

@@ -107,7 +107,7 @@ What isn't covered yet is in [docs/KNOWN-ISSUES.md](docs/KNOWN-ISSUES.md).
 
 | Folder | What |
 |---|---|
-| [`hardware/`](hardware/) | KiCad 9 project (schematic, PCB, footprints), the schematic as a PDF, the JLCPCB order files, and a jig for cutting the light pipe |
+| [`hardware/`](hardware/) | KiCad 9 project (schematic, PCB, footprints), the schematic as a PDF, the JLCPCB order files, a jig that positions the Pico for soldering, and a jig for cutting the light pipe |
 | [`firmware/`](firmware/) | The Pico 2 firmware source, the patches to DRAMscope, the build script and the built image |
 | [`case/`](case/) | The OpenSCAD case model, the Rev B STLs and the label |
 | [`docs/`](docs/) | The user manual, [assembly](docs/ASSEMBLY.md), [usage and updates](docs/USAGE.md), [testing](docs/TESTING.md) and [known issues](docs/KNOWN-ISSUES.md) |

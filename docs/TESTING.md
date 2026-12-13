@@ -73,4 +73,12 @@ Everything built in this repository was rebuilt from its own sources and compare
 |---|---|---|
 | `firmware/dramscope_cart.uf2` (MD5 `3e5b0a1cd4a49995e1c4e554620dd019`) | `firmware/build.sh` (Pico SDK, Arm GNU toolchain 14.2.rel1, DRAMscope v1.9), with `SOURCE_DATE_EPOCH` set to 1 November 2026 | Byte-identical. Without it, only the build date the Pico SDK stamps into the image differs |
 | `hardware/jlcpcb-revb/dramscope-cart-revB-gerbers.zip` | KiCad 9.0.8 from `hardware/dramscope-cart.kicad_pcb` | Every Gerber and drill file identical apart from its creation date |
-| `case/stl/*.stl`, `hardware/jig/filament-cut-jig.stl` | OpenSCAD from the `.scad` files | The same triangles |
+| `case/stl/*.stl`, `hardware/jig/*.stl` | OpenSCAD from the `.scad` files | The same triangles |
+
+## The Pico jig against the board
+
+`hardware/jig/pico-jig.stl` was placed on a 3D export of the board from KiCad 9.0.8, with every
+part's 3D model including the Pico, and the two were intersected in OpenSCAD. In place, the jig
+and the board share no volume. Moving the jig 0.3 mm forward, back or sideways, or 0.1 mm down
+into the board, makes them overlap, so the check would catch a jig that was off. Only SW1 had no
+3D model, and the jig does not reach the corner where SW1 sits.
